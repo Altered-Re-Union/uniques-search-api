@@ -174,7 +174,9 @@ pub struct CardsDataSet {
 }
 
 impl CardsDataSet {
-    /// `root` is a CardsData checkout; `set` selects `data/csv/Unique/<set>/*.csv`.
+    /// `root` is a CardsData checkout; `set` selects `data/csv/Unique/<set>/*.csv`, or the per-faction
+    /// shards `data/csv/Unique/<set>/<FACTION>/*.csv` that CardApi publishes (see
+    /// [`unique_shard_dirs`]).
     pub fn load(root: &Path, set: &str) -> Result<Self> {
         let csv_root = root.join("data").join("csv");
 
@@ -190,9 +192,15 @@ impl CardsDataSet {
         })?;
 
         let set_dir = csv_root.join("Unique").join(set);
-        let unique_prints = read_all(&set_dir.join("UniquePrints.csv"))?;
-        let unique_print_effects =
-            read_unique_print_effects(&set_dir.join("UniquePrintEffectFragments.csv"))?;
+        let mut unique_prints = Vec::new();
+        let mut unique_print_effects = BTreeMap::new();
+        for dir in unique_shard_dirs(&set_dir)? {
+            unique_prints.extend(read_all::<UniquePrintRow>(&dir.join("UniquePrints.csv"))?);
+            read_unique_print_effects(
+                &dir.join("UniquePrintEffectFragments.csv"),
+                &mut unique_print_effects,
+            )?;
+        }
 
         Ok(Self {
             families,
@@ -533,11 +541,69 @@ fn read_family_sub_types(path: &Path) -> Result<BTreeMap<i64, Vec<String>>> {
 
 fn read_unique_print_effects(
     path: &Path,
-) -> Result<BTreeMap<i64, Vec<UniquePrintEffectFragmentRow>>> {
+    out: &mut BTreeMap<i64, Vec<UniquePrintEffectFragmentRow>>,
+) -> Result<()> {
     let rows: Vec<UniquePrintEffectFragmentRow> = read_all(path)?;
-    let mut out: BTreeMap<i64, Vec<UniquePrintEffectFragmentRow>> = BTreeMap::new();
     for row in rows {
         out.entry(row.unique_print_id).or_default().push(row);
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Directories holding a set's unique CSVs (`UniquePrints.csv` + `UniquePrintEffectFragments.csv`).
+///
+/// Either the set directory itself (flat layout), or, when it has no `UniquePrints.csv`, each of its
+/// sub-directories that has one, in name order. CardApi shards uniques per faction
+/// (`Unique/<SET>/<FACTION>/`) to keep every file under GitHub's 100 MB limit. Row order does not
+/// matter: prints are sorted by [`CardsDataSet::sorted_print_indices`] and effect rows are grouped by
+/// print id.
+fn unique_shard_dirs(set_dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    if set_dir.join("UniquePrints.csv").is_file() {
+        return Ok(vec![set_dir.to_path_buf()]);
+    }
+    let mut dirs: Vec<_> = std::fs::read_dir(set_dir)
+        .with_context(|| format!("open {}", set_dir.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.join("UniquePrints.csv").is_file())
+        .collect();
+    if dirs.is_empty() {
+        bail!(
+            "no UniquePrints.csv in {} nor in any of its sub-directories",
+            set_dir.display()
+        );
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+#[cfg(test)]
+mod shard_tests {
+    use super::unique_shard_dirs;
+    use std::fs;
+
+    #[test]
+    fn flat_layout_is_the_set_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("UniquePrints.csv"), "").unwrap();
+        assert_eq!(unique_shard_dirs(tmp.path()).unwrap(), vec![tmp.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn sharded_layout_lists_faction_dirs_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        for faction in ["YZ", "AX", "BR"] {
+            fs::create_dir(tmp.path().join(faction)).unwrap();
+            fs::write(tmp.path().join(faction).join("UniquePrints.csv"), "").unwrap();
+        }
+        fs::create_dir(tmp.path().join("empty")).unwrap();
+        let dirs = unique_shard_dirs(tmp.path()).unwrap();
+        let names: Vec<_> = dirs.iter().map(|d| d.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(names, ["AX", "BR", "YZ"]);
+    }
+
+    #[test]
+    fn missing_files_fail() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(unique_shard_dirs(tmp.path()).is_err());
+    }
 }
