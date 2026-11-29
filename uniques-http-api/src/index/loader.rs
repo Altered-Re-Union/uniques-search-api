@@ -720,9 +720,25 @@ fn is_tar_zst(path: &Path) -> bool {
             .is_some_and(|stem| stem.ends_with(".tar"))
 }
 
-/// Read only `manifest.json` (cheap hot-reload poll step).
-pub fn read_manifest_from(storage: &impl IndexStorage) -> Result<IndexManifest> {
-    read_json(storage, "manifest.json")
+/// Read only `manifest.json` from a local directory or `.tar.zst` archive without
+/// loading the entire archive into RAM on every hot-reload poll tick.
+pub fn read_manifest_from_local_path(path: &Path) -> Result<IndexManifest> {
+    if path.is_dir() {
+        let manifest_path = path.join("manifest.json");
+        let bytes = std::fs::read(&manifest_path)
+            .with_context(|| format!("read {}", manifest_path.display()))?;
+        return serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse {}", manifest_path.display()));
+    }
+    if is_tar_zst(path) {
+        let bytes = TarZstIndexStorage::read_single_entry(path, "manifest.json")?;
+        return serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse manifest.json from {}", path.display()));
+    }
+    bail!(
+        "INDEX_PATH must be a directory or a .tar.zst file (got {})",
+        path.display()
+    )
 }
 
 /// Eagerly load the full index from storage into memory.

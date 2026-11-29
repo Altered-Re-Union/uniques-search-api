@@ -2,8 +2,8 @@
 //!
 //! Combines `UniquesIndex` and `NonUniqueQueryIndex` behind one response shape (`cards[]` items
 //! tagged with `"kind": "unique" | "nonunique"` and serialized as rich `CardV2` objects),
-//! supporting full filtering, branch exclusion (e.g. effect/support filters are uniques-only;
-//! non-Character types, `NE` faction, `COMMON`/`RARE`/`EXALTED` rarities, and non-standard
+//! supporting unified effect/support/text/format filtering across both branches, branch-specific
+//! facets (non-Character types, `NE` faction, `COMMON`/`RARE`/`EXALTED` rarities, and non-standard
 //! variations apply to non-uniques), and global sorting across both branches without sorting raw
 //! card vectors per request.
 
@@ -1441,19 +1441,28 @@ fn build_nonunique_bitmap(
     if !req.sets.is_empty() {
         let mut combined = RoaringBitmap::new();
         for s in &req.sets {
-            if let Some(bmp) = nu.set.get(s.as_str()) {
+            let upper = s.to_ascii_uppercase();
+            if let Some(bmp) = nu.set.get(s.as_str()).or_else(|| nu.set.get(upper.as_str())) {
                 combined |= bmp;
             } else {
-                // Also support matching display set code (`BTG` -> `CORE`, etc.).
-                let upper = s.to_ascii_uppercase();
-                for (idx, meta) in nu.prints.iter().enumerate() {
-                    if meta.set.eq_ignore_ascii_case(&upper)
-                        || meta
-                            .set_code
-                            .as_deref()
-                            .is_some_and(|c| c.eq_ignore_ascii_case(&upper))
-                    {
-                        combined.insert(idx as u32);
+                let mut matched_set_bitmap = false;
+                for set_ref in references_for_display_code(&upper) {
+                    if let Some(bmp) = nu.set.get(set_ref) {
+                        combined |= bmp;
+                        matched_set_bitmap = true;
+                    }
+                }
+                if !matched_set_bitmap {
+                    // Fallback scan of print metadata when display code aliases are outside KNOWN_SETS.
+                    for (idx, meta) in nu.prints.iter().enumerate() {
+                        if meta.set.eq_ignore_ascii_case(&upper)
+                            || meta
+                                .set_code
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(&upper))
+                        {
+                            combined.insert(idx as u32);
+                        }
                     }
                 }
             }

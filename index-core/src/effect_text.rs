@@ -126,6 +126,11 @@ pub fn expand_keyword_tokens(
     out
 }
 
+/// True when an effect fragment string represents the empty sentinel (`"[]"`).
+pub fn is_empty_sentinel(text: &str) -> bool {
+    text.trim() == "[]"
+}
+
 /// Returns true when the entire text is a standalone parenthetical rules reminder (e.g.
 /// `"(If I leave the Expedition zone, remove me from the game.)"`).
 pub fn is_pure_reminder_text(text: &str) -> bool {

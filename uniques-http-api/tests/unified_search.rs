@@ -1070,3 +1070,15 @@ async fn unique_without_effect_ids_has_no_abilities_key() {
     assert_eq!(status, 200);
     assert!(uniq.get("abilities").is_none());
 }
+
+#[tokio::test]
+async fn nonunique_display_set_code_and_lowercase_set_match_via_set_bitmaps() {
+    let (_tmp, state) = build_unified_test_server();
+    // "BTG" maps to CORE/COREKS via KNOWN_SETS even for non-uniques; "core" matches case-insensitively.
+    let (status, res_btg) = get_json(&state, "/api/v2/search?set[]=BTG&rarity[]=COMMON").await;
+    assert_eq!(status, 200);
+    let (status, res_core) = get_json(&state, "/api/v2/search?set[]=core&rarity[]=COMMON").await;
+    assert_eq!(status, 200);
+    assert_eq!(refs_of(&res_btg), refs_of(&res_core));
+    assert!(!refs_of(&res_btg).is_empty());
+}

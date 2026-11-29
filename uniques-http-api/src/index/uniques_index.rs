@@ -496,7 +496,7 @@ pub(crate) fn build_effect_text_search_keys(
         let mut keys = Vec::new();
         for (locale, t) in &entry.translations {
             let raw = t.text.trim();
-            if raw.is_empty() || raw == "[]" {
+            if raw.is_empty() || index_core::effect_text::is_empty_sentinel(raw) {
                 continue;
             }
             let raw_key = crate::index::text_search::search_key(raw);

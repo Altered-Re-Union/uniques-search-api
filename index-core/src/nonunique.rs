@@ -26,10 +26,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const VALUE_BUCKETS: usize = 16;
 const LOCALES: [&str; 5] = ["en_US", "fr_FR", "es_ES", "de_DE", "it_IT"];
+const IDGD_TRIGGER_ABSENT: u32 = 23;
+const IDGD_CONDITION_ABSENT: u32 = 191;
+const FIRST_SYNTHETIC_NONUNIQUE_IDGD: u32 = 1000;
 
 pub use crate::effect_text::{
-    canonical_keyword, expand_keyword_tokens, is_pure_reminder_text, strip_trailing_reminder,
+    canonical_keyword, expand_keyword_tokens, is_empty_sentinel, is_pure_reminder_text,
+    strip_trailing_reminder,
 };
+use crate::roar_io::write_roar_if_nonempty;
 
 /// Map `RarityReference` to an on-disk code (`0` = unknown/unmapped). `U` (Unique) isn't expected
 /// on a non-unique row but isn't rejected here either — see `load_nonunique_prints`.
@@ -479,9 +484,7 @@ impl NonUniqueIndex {
         let factions_dir = nonunique_root.join("factions");
         fs::create_dir_all(&factions_dir)?;
         for (reference, bitmap) in &self.faction {
-            if !bitmap.is_empty() {
-                write_single_bitmap(&factions_dir.join(format!("{reference}.roar")), bitmap)?;
-            }
+            write_roar_if_nonempty(&factions_dir.join(format!("{reference}.roar")), bitmap)?;
         }
         write_coded_bitmaps(
             &nonunique_root.join("rarity"),
@@ -500,20 +503,20 @@ impl NonUniqueIndex {
         write_named_bitmaps(&nonunique_root.join("family"), &self.family)?;
         write_named_bitmaps(&nonunique_root.join("keywords"), &self.keywords)?;
 
-        write_single_bitmap(&nonunique_root.join("serialized.roar"), &self.serialized)?;
-        write_single_bitmap(&nonunique_root.join("has_no_effect.roar"), &self.has_no_effect)?;
+        write_roar_if_nonempty(&nonunique_root.join("serialized.roar"), &self.serialized)?;
+        write_roar_if_nonempty(&nonunique_root.join("has_no_effect.roar"), &self.has_no_effect)?;
 
         let cost_rel_root = nonunique_root.join("cost_relations");
         fs::create_dir_all(&cost_rel_root)?;
-        write_single_bitmap(&cost_rel_root.join("equal.roar"), &self.cost_equal)?;
-        write_single_bitmap(&cost_rel_root.join("main_higher.roar"), &self.cost_main_higher)?;
-        write_single_bitmap(&cost_rel_root.join("recall_higher.roar"), &self.cost_recall_higher)?;
+        write_roar_if_nonempty(&cost_rel_root.join("equal.roar"), &self.cost_equal)?;
+        write_roar_if_nonempty(&cost_rel_root.join("main_higher.roar"), &self.cost_main_higher)?;
+        write_roar_if_nonempty(&cost_rel_root.join("recall_higher.roar"), &self.cost_recall_higher)?;
 
         let status_root = nonunique_root.join("status");
         fs::create_dir_all(&status_root)?;
-        write_single_bitmap(&status_root.join("banned.roar"), &self.banned)?;
-        write_single_bitmap(&status_root.join("errated.roar"), &self.errated)?;
-        write_single_bitmap(&status_root.join("suspended.roar"), &self.suspended)?;
+        write_roar_if_nonempty(&status_root.join("banned.roar"), &self.banned)?;
+        write_roar_if_nonempty(&status_root.join("errated.roar"), &self.errated)?;
+        write_roar_if_nonempty(&status_root.join("suspended.roar"), &self.suspended)?;
 
         let stats_root = nonunique_root.join("stats");
         fs::create_dir_all(&stats_root)?;
@@ -521,15 +524,7 @@ impl NonUniqueIndex {
             let field_dir = stats_root.join(name);
             fs::create_dir_all(&field_dir)?;
             for (value, bitmap) in buckets.iter().enumerate() {
-                if bitmap.is_empty() {
-                    continue;
-                }
-                let path = field_dir.join(format!("{value:02}.roar"));
-                let mut bytes = Vec::new();
-                bitmap
-                    .serialize_into(&mut bytes)
-                    .with_context(|| format!("serialize {name} value {value}"))?;
-                fs::write(&path, bytes)?;
+                write_roar_if_nonempty(&field_dir.join(format!("{value:02}.roar")), bitmap)?;
             }
         }
 
@@ -540,10 +535,10 @@ impl NonUniqueIndex {
         if !self.id_gd_whole.is_empty() {
             fs::create_dir_all(&id_gd_dir)?;
             for (id_gd, bitmap) in &self.id_gd_whole {
-                write_single_bitmap(&id_gd_dir.join(format!("{id_gd}.roar")), bitmap)?;
+                write_roar_if_nonempty(&id_gd_dir.join(format!("{id_gd}.roar")), bitmap)?;
             }
             for ((id_gd, suffix), bitmap) in &self.id_gd_per_line {
-                write_single_bitmap(&id_gd_dir.join(format!("{id_gd}_{suffix}.roar")), bitmap)?;
+                write_roar_if_nonempty(&id_gd_dir.join(format!("{id_gd}_{suffix}.roar")), bitmap)?;
             }
         }
 
@@ -569,7 +564,7 @@ impl NonUniqueIndex {
             let mut translations = BTreeMap::new();
             for locale in LOCALES {
                 let raw = fragment_text_for_locale(frag, locale);
-                let text = if id_gd >= 1000 && element_type == "OUTPUT" {
+                let text = if id_gd >= FIRST_SYNTHETIC_NONUNIQUE_IDGD && element_type == "OUTPUT" {
                     strip_trailing_reminder(raw)
                 } else {
                     raw
@@ -594,17 +589,6 @@ impl NonUniqueIndex {
     }
 }
 
-fn write_single_bitmap(path: &Path, bitmap: &RoaringBitmap) -> Result<()> {
-    if bitmap.is_empty() {
-        return Ok(());
-    }
-    let mut bytes = Vec::new();
-    bitmap
-        .serialize_into(&mut bytes)
-        .with_context(|| format!("serialize {}", path.display()))?;
-    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
-}
-
 /// Writes one `.roar` per non-empty entry, plus an `_index.json` array of the names that got a
 /// file. Unlike faction/rarity/product (a small fixed code space the HTTP loader can just probe
 /// with `has_file`), set/type/subtype are open-ended — a new set release adds new values — so the
@@ -616,7 +600,7 @@ fn write_named_bitmaps(dir: &Path, bitmaps: &BTreeMap<String, RoaringBitmap>) ->
         if bitmap.is_empty() {
             continue;
         }
-        write_single_bitmap(&dir.join(format!("{name}.roar")), bitmap)?;
+        write_roar_if_nonempty(&dir.join(format!("{name}.roar")), bitmap)?;
         present.push(name);
     }
     let index_json = serde_json::to_string_pretty(&present)?;
@@ -638,12 +622,7 @@ fn write_coded_bitmaps(
         let Some(reference) = reference_from_code(*code) else {
             continue;
         };
-        let path = dir.join(format!("{reference}.roar"));
-        let mut bytes = Vec::new();
-        bitmap
-            .serialize_into(&mut bytes)
-            .with_context(|| format!("serialize {reference}"))?;
-        fs::write(&path, bytes)?;
+        write_roar_if_nonempty(&dir.join(format!("{reference}.roar")), bitmap)?;
     }
     Ok(())
 }
@@ -1195,8 +1174,8 @@ fn build_print_effects(
         let pos_t = positive_id(row.trigger_id);
         let pos_c = positive_id(row.condition_id);
         let pos_o = positive_id(row.effect_id);
-        let is_pure_reminder = matches!(pos_t, None | Some(23))
-            && matches!(pos_c, None | Some(191))
+        let is_pure_reminder = matches!(pos_t, None | Some(IDGD_TRIGGER_ABSENT))
+            && matches!(pos_c, None | Some(IDGD_CONDITION_ABSENT))
             && row
                 .effect_id
                 .and_then(|id| texts.get(&id))
@@ -1230,7 +1209,7 @@ fn build_print_effects(
                     }
                 }
                 let raw_t = fragment_text_for_locale(frag, locale);
-                if raw_t.is_empty() || raw_t.trim() == "[]" {
+                if raw_t.is_empty() || is_empty_sentinel(raw_t) {
                     continue;
                 }
                 if locale == "en_US" {
@@ -1395,15 +1374,15 @@ pub fn build_nonunique_index(
     let built_index = index_builder.into_index();
     built_index.write_dir(&set_out)?;
 
+    let idgd_catalog_path = nonunique_out.join("idgd_catalog.json");
     let idgd_catalog = built_index.build_idgd_catalog(&refs.effect_texts);
     if !idgd_catalog.entries.is_empty() {
         let idgd_json = serde_json::to_string(&idgd_catalog)?;
-        fs::write(nonunique_out.join("idgd_catalog.json"), idgd_json).with_context(|| {
-            format!(
-                "write {}",
-                nonunique_out.join("idgd_catalog.json").display()
-            )
-        })?;
+        fs::write(&idgd_catalog_path, idgd_json)
+            .with_context(|| format!("write {}", idgd_catalog_path.display()))?;
+    } else if idgd_catalog_path.exists() {
+        fs::remove_file(&idgd_catalog_path)
+            .with_context(|| format!("remove stale {}", idgd_catalog_path.display()))?;
     }
 
     let effect_text_json = serde_json::to_string(&effect_texts)?;

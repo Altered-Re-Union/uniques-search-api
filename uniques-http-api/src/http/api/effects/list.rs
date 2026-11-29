@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use index_core::card::LocaleText;
+use index_core::effect_text::{is_pure_reminder_text, strip_trailing_reminder};
 use index_core::idgd_catalog::{IdGdCatalog, IdGdCatalogEntry};
 use index_core::nonunique::NonUniqueIdGdEntry;
 use anyhow::Context;
@@ -29,6 +30,9 @@ pub fn build_unified_effects_list(
     let mut output: BTreeMap<u32, EffectPartWithRegion> = BTreeMap::new();
 
     for entry in &unique_catalog.entries {
+        if is_pure_reminder_entry_translations(&entry.translations) {
+            continue;
+        }
         let target = match entry.element_type.as_str() {
             "TRIGGER" => &mut triggers,
             "CONDITION" => &mut conditions,
@@ -41,6 +45,13 @@ pub fn build_unified_effects_list(
     if let Some(nu_entries) = nonunique_entries {
         let aliases = index_core::idgd_collapse::IdGdAliasMap::from_catalog(unique_catalog);
         for entry in nu_entries {
+            if entry
+                .translations
+                .get("en_US")
+                .is_some_and(|s| is_pure_reminder_text(s))
+            {
+                continue;
+            }
             let canon_id = aliases.resolve(entry.id_gd);
             let target = match entry.element_type.as_str() {
                 "TRIGGER" => &mut triggers,
@@ -55,23 +66,29 @@ pub fn build_unified_effects_list(
             } else {
                 Vec::new()
             };
+            let entry_spell_only = if !entry.card_types.is_empty() || entry.spell_only {
+                entry.spell_only
+            } else {
+                entry_types.len() == 1 && entry_types[0] == "SPELL"
+            };
             if let Some(existing) = target.get_mut(&canon_id) {
                 existing.is_main |= entry.is_main;
                 existing.is_echo |= entry.is_echo;
-                existing.spell_only &= entry.spell_only;
+                existing.spell_only &= entry_spell_only;
                 merge_card_types(&mut existing.card_types, &entry_types);
             } else {
                 let mut card_types = Vec::new();
                 merge_card_types(&mut card_types, &entry_types);
+                let translations = clean_plain_translations(&entry.translations, &entry.element_type);
                 target.insert(
                     canon_id,
                     EffectPartWithRegion {
                         id_gd: canon_id,
-                        text: entry.translations.clone(),
+                        text: translations,
                         is_echo: entry.is_echo,
                         is_main: entry.is_main,
                         duplicated_id_gd: Vec::new(),
-                        spell_only: entry.spell_only,
+                        spell_only: entry_spell_only,
                         card_types,
                     },
                 );
@@ -105,10 +122,33 @@ pub fn serialize_effects_list(response: &EffectsListResponse) -> anyhow::Result<
     Ok(Bytes::from(bytes))
 }
 
+fn is_pure_reminder_entry_translations(translations: &BTreeMap<String, LocaleText>) -> bool {
+    translations
+        .get("en_US")
+        .is_some_and(|t| is_pure_reminder_text(&t.text))
+}
+
+fn clean_plain_translations(
+    translations: &BTreeMap<String, String>,
+    element_type: &str,
+) -> BTreeMap<String, String> {
+    translations
+        .iter()
+        .map(|(locale, text)| {
+            let cleaned = if element_type == "OUTPUT" {
+                strip_trailing_reminder(text)
+            } else {
+                text.trim()
+            };
+            (locale.clone(), cleaned.to_string())
+        })
+        .collect()
+}
+
 fn effect_part_with_region(entry: &IdGdCatalogEntry) -> EffectPartWithRegion {
     EffectPartWithRegion {
         id_gd: entry.id_gd,
-        text: translations_to_text(&entry.translations),
+        text: translations_to_text(&entry.translations, &entry.element_type),
         is_echo: entry.is_echo,
         is_main: entry.is_main,
         duplicated_id_gd: entry.duplicated_id_gd.clone(),
@@ -118,10 +158,20 @@ fn effect_part_with_region(entry: &IdGdCatalogEntry) -> EffectPartWithRegion {
     }
 }
 
-fn translations_to_text(translations: &BTreeMap<String, LocaleText>) -> BTreeMap<String, String> {
+fn translations_to_text(
+    translations: &BTreeMap<String, LocaleText>,
+    element_type: &str,
+) -> BTreeMap<String, String> {
     translations
         .iter()
-        .map(|(locale, t)| (locale.clone(), t.text.clone()))
+        .map(|(locale, t)| {
+            let cleaned = if element_type == "OUTPUT" {
+                strip_trailing_reminder(&t.text)
+            } else {
+                t.text.trim()
+            };
+            (locale.clone(), cleaned.to_string())
+        })
         .collect()
 }
 
@@ -265,5 +315,49 @@ mod tests {
         assert_eq!(list.output[2].id_gd, 30);
         assert_eq!(list.output[2].card_types, vec!["LANDMARK_PERMANENT"]);
         assert!(!list.output[2].spell_only);
+    }
+
+    #[test]
+    fn unified_list_filters_pure_reminders_strips_trailing_and_derives_legacy_spell_only() {
+        let unique = IdGdCatalog {
+            set: "TEST".to_string(),
+            entries: vec![
+                entry(10, "OUTPUT", "(Reminder only.)", true, false),
+                entry(11, "OUTPUT", "Draw a card. (Then discard it.)", true, false),
+            ],
+        };
+        let nu = vec![
+            NonUniqueIdGdEntry {
+                id_gd: 20,
+                element_type: "OUTPUT".to_string(),
+                translations: BTreeMap::from([("en_US".to_string(), "(Support reminder.)".to_string())]),
+                is_main: false,
+                is_echo: true,
+                main_lines: Vec::new(),
+                has_ec: true,
+                spell_only: false,
+                card_types: Vec::new(),
+            },
+            NonUniqueIdGdEntry {
+                id_gd: 21,
+                element_type: "OUTPUT".to_string(),
+                translations: BTreeMap::from([("en_US".to_string(), "Play a spell. (Ignore costs.)".to_string())]),
+                is_main: true,
+                is_echo: false,
+                main_lines: vec![1],
+                has_ec: false,
+                spell_only: false, // legacy prebuilt catalog missing spell_only + card_types
+                card_types: Vec::new(),
+            },
+        ];
+        let fallback = BTreeMap::from([(21, vec!["SPELL".to_string()])]);
+
+        let list = build_unified_effects_list(&unique, Some(&nu), Some(&fallback));
+        assert_eq!(list.output.len(), 2);
+        assert_eq!(list.output[0].id_gd, 11);
+        assert_eq!(list.output[0].text.get("en_US").map(String::as_str), Some("Draw a card."));
+        assert_eq!(list.output[1].id_gd, 21);
+        assert_eq!(list.output[1].text.get("en_US").map(String::as_str), Some("Play a spell."));
+        assert!(list.output[1].spell_only);
     }
 }

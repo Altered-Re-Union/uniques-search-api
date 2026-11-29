@@ -1162,7 +1162,7 @@ fn build_effect_line_localized(
             .idgd_entry(id as u32)
             .map(|entry| pick_translation(&entry.translations, locale))
             .unwrap_or_default();
-        if !text.is_empty() {
+        if !text.is_empty() && !index_core::effect_text::is_empty_sentinel(&text) {
             parts.push(text);
         }
     }
@@ -1202,7 +1202,9 @@ fn build_abilities(
                 entry
                     .translations
                     .iter()
-                    .filter(|(_, t)| !t.text.is_empty())
+                    .filter(|(_, t)| {
+                        !t.text.is_empty() && !index_core::effect_text::is_empty_sentinel(&t.text)
+                    })
                     .map(|(locale, t)| (locale.clone(), t.text.clone()))
                     .collect()
             })
