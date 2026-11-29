@@ -108,6 +108,11 @@ fn merge_nonunique_entries(
     output: &mut BTreeMap<u32, EffectPartWithRegion>,
 ) {
     let aliases = index_core::idgd_collapse::IdGdAliasMap::from_catalog(unique_catalog);
+    let unique_dups_by_id: BTreeMap<u32, &[u32]> = unique_catalog
+        .entries
+        .iter()
+        .map(|e| (e.id_gd, e.duplicated_id_gd.as_slice()))
+        .collect();
     for entry in nu_entries {
         if is_pure_reminder_translations(&entry.translations) {
             continue;
@@ -138,6 +143,11 @@ fn merge_nonunique_entries(
             let mut card_types = Vec::new();
             merge_card_types(&mut card_types, &entry_types);
             let translations = clean_translations(&entry.translations, kind);
+            let duplicated_id_gd = unique_dups_by_id
+                .get(&canon_id)
+                .copied()
+                .unwrap_or_default()
+                .to_vec();
             target.insert(
                 canon_id,
                 EffectPartWithRegion {
@@ -145,7 +155,7 @@ fn merge_nonunique_entries(
                     text: translations,
                     is_echo: entry.is_echo,
                     is_main: entry.is_main,
-                    duplicated_id_gd: Vec::new(),
+                    duplicated_id_gd,
                     spell_only: entry_spell_only,
                     card_types,
                 },
@@ -387,5 +397,30 @@ mod tests {
         assert_eq!(list.output[1].id_gd, 21);
         assert_eq!(list.output[1].text.get("en_US").map(String::as_str), Some("Play a spell."));
         assert!(list.output[1].spell_only);
+    }
+
+    #[test]
+    fn nonunique_list_preserves_duplicated_id_gd_for_collapsed_aliases() {
+        let mut canonical = entry(3, "OUTPUT", "[AFTER_YOU].", true, false);
+        canonical.duplicated_id_gd = vec![95, 195];
+        let unique = IdGdCatalog {
+            set: "TEST".to_string(),
+            entries: vec![canonical],
+        };
+        let nu = vec![NonUniqueIdGdEntry {
+            id_gd: 95,
+            element_type: "OUTPUT".to_string(),
+            translations: BTreeMap::from([("en_US".to_string(), "[AFTER_YOU].".to_string())]),
+            is_main: true,
+            is_echo: false,
+            main_lines: vec![1],
+            spell_only: false,
+            card_types: vec!["CHARACTER".to_string()],
+        }];
+
+        let list = build_nonunique_effects_list(&unique, &nu, None);
+        assert_eq!(list.output.len(), 1);
+        assert_eq!(list.output[0].id_gd, 3);
+        assert_eq!(list.output[0].duplicated_id_gd, vec![95, 195]);
     }
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use index_core::bitmap::EffectLine;
-use index_core::effect_text::is_pure_reminder_translations;
+use index_core::effect_text::{is_pure_reminder_translations, EffectElementType};
 use index_core::idgd_collapse::IdGdAliasMap;
 use roaring::RoaringBitmap;
 
@@ -27,23 +27,6 @@ use crate::index::{NonUniqueQueryIndex, UniquesIndex};
 
 pub(crate) const MAIN_LINES: [EffectLine; 3] = [EffectLine::M1, EffectLine::M2, EffectLine::M3];
 pub(crate) const SUPPORT_LINES: [EffectLine; 1] = [EffectLine::Ec];
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Part {
-    Trigger,
-    Condition,
-    Output,
-}
-
-impl Part {
-    pub(crate) fn element_type(self) -> &'static str {
-        match self {
-            Part::Trigger => "TRIGGER",
-            Part::Condition => "CONDITION",
-            Part::Output => "OUTPUT",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Region {
@@ -162,7 +145,7 @@ pub(crate) struct ReachableIdGdQuery<'a> {
     pub(crate) unique: &'a UniquesIndex,
     pub(crate) unique_base: &'a RoaringBitmap,
     pub(crate) nonunique_base: &'a RoaringBitmap,
-    pub(crate) part: Part,
+    pub(crate) part: EffectElementType,
     pub(crate) region: Region,
     pub(crate) co1: &'a [u32],
     pub(crate) co2: &'a [u32],
@@ -173,11 +156,11 @@ pub struct UnifiedEffectIndex {
     /// Canonical `idGd` -> `"TRIGGER" | "CONDITION" | "OUTPUT"`.
     id_to_type: BTreeMap<u32, String>,
     /// Unique `idGd`s eligible for `/api/v2/effects/filtered`, excluding pure-reminder entries.
-    unique_ids_by_type: BTreeMap<String, Vec<u32>>,
+    unique_ids_by_type: BTreeMap<EffectElementType, Vec<u32>>,
     /// Non-unique per-line bitmaps keyed by *canonical* `idGd` (aliases merged at bind time).
     nu_per_line: BTreeMap<(u32, NonUniqueEffectLine), RoaringBitmap>,
     /// Distinct canonical `idGd`s present in the non-unique branch, grouped by element_type.
-    nu_ids_by_type: BTreeMap<String, Vec<u32>>,
+    nu_ids_by_type: BTreeMap<EffectElementType, Vec<u32>>,
     nu_max_main_lines: u8,
     /// Pre-serialized JSON body for `GET /api/v2/effects` (unified).
     effects_body: Arc<Bytes>,
@@ -188,14 +171,16 @@ pub struct UnifiedEffectIndex {
 impl UnifiedEffectIndex {
     pub fn build(unique: &UniquesIndex, nonunique: Option<&NonUniqueQueryIndex>) -> Self {
         let mut id_to_type: BTreeMap<u32, String> = BTreeMap::new();
-        let mut unique_ids_by_type_set: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let mut unique_ids_by_type_set: BTreeMap<EffectElementType, BTreeSet<u32>> = BTreeMap::new();
         for entry in &unique.idgd_catalog().entries {
             id_to_type.insert(entry.id_gd, entry.element_type.clone());
             if !is_pure_reminder_translations(&entry.translations) {
-                unique_ids_by_type_set
-                    .entry(entry.element_type.clone())
-                    .or_default()
-                    .insert(entry.id_gd);
+                if let Some(kind) = EffectElementType::parse(&entry.element_type) {
+                    unique_ids_by_type_set
+                        .entry(kind)
+                        .or_default()
+                        .insert(entry.id_gd);
+                }
             }
         }
         let unique_ids_by_type = unique_ids_by_type_set
@@ -204,7 +189,7 @@ impl UnifiedEffectIndex {
             .collect();
 
         let mut nu_per_line: BTreeMap<(u32, NonUniqueEffectLine), RoaringBitmap> = BTreeMap::new();
-        let mut nu_ids_by_type_set: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+        let mut nu_ids_by_type_set: BTreeMap<EffectElementType, BTreeSet<u32>> = BTreeMap::new();
         let mut nu_max_main_lines: u8 = 0;
 
         if let Some(nu) = nonunique {
@@ -215,10 +200,12 @@ impl UnifiedEffectIndex {
                     .entry(canon_id)
                     .or_insert_with(|| entry.element_type.clone());
                 if !is_pure_reminder_translations(&entry.translations) {
-                    nu_ids_by_type_set
-                        .entry(entry.element_type.clone())
-                        .or_default()
-                        .insert(canon_id);
+                    if let Some(kind) = EffectElementType::parse(&entry.element_type) {
+                        nu_ids_by_type_set
+                            .entry(kind)
+                            .or_default()
+                            .insert(canon_id);
+                    }
                 }
             }
             for (&(raw_id, line), bmp) in &nu.id_gd_per_line {
@@ -357,11 +344,10 @@ impl UnifiedEffectIndex {
     /// Compute canonical `idGd`s of `query.part` reachable in `query.region` given the already-
     /// filtered base bitmaps and the edited slot's other two co-constraint buckets (`co1`, `co2`).
     pub(crate) fn reachable_id_gds(&self, query: &ReachableIdGdQuery<'_>) -> Vec<u32> {
-        let element_type = query.part.element_type();
         let aliases = query.unique.id_gd_aliases();
         let mut reachable: BTreeSet<u32> = BTreeSet::new();
 
-        if let Some(candidate_ids) = self.unique_ids_by_type.get(element_type) {
+        if let Some(candidate_ids) = self.unique_ids_by_type.get(&query.part) {
             let lines: &[EffectLine] = match query.region {
                 Region::Main(_) => &MAIN_LINES,
                 Region::Support => &SUPPORT_LINES,
@@ -381,7 +367,7 @@ impl UnifiedEffectIndex {
             );
         }
 
-        if let Some(candidate_ids) = self.nu_ids_by_type.get(element_type) {
+        if let Some(candidate_ids) = self.nu_ids_by_type.get(&query.part) {
             let nu_lines: Vec<NonUniqueEffectLine> = match query.region {
                 Region::Main(_) => (1..=self.nu_max_main_lines)
                     .map(NonUniqueEffectLine::Main)

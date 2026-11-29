@@ -319,26 +319,7 @@ fn build_nonunique_bitmap(
     }
 
     if !req.keywords.is_empty() {
-        let combined = match req.keyword_mode {
-            KeywordMode::Or => {
-                let mut u = RoaringBitmap::new();
-                for kw in &req.keywords {
-                    if let Some(bmp) = nu.keywords.get(kw) {
-                        u |= bmp;
-                    }
-                }
-                u
-            }
-            KeywordMode::And => {
-                let mut first: Option<RoaringBitmap> = None;
-                for kw in &req.keywords {
-                    let bmp = nu.keywords.get(kw).cloned().unwrap_or_default();
-                    intersect(&mut first, bmp);
-                }
-                first.unwrap_or_default()
-            }
-        };
-        intersect(&mut acc, combined);
+        intersect(&mut acc, keyword_bitmap(&nu.keywords, &req.keywords, req.keyword_mode));
     }
 
     if !req.products.is_empty() {
@@ -521,13 +502,13 @@ fn build_unique_search_bitmap(
         bitmap &= fam_bmp;
     }
     if !req.keywords.is_empty() {
-        bitmap &= unique_keyword_bitmap(unique, &req.keywords, req.keyword_mode);
+        bitmap &= keyword_bitmap(unique.keyword_bitmaps(), &req.keywords, req.keyword_mode);
     }
     Ok(bitmap)
 }
 
-fn unique_keyword_bitmap(
-    unique: &UniquesIndex,
+fn keyword_bitmap(
+    map: &std::collections::BTreeMap<String, RoaringBitmap>,
     keywords: &[String],
     mode: KeywordMode,
 ) -> RoaringBitmap {
@@ -535,7 +516,7 @@ fn unique_keyword_bitmap(
         KeywordMode::Or => {
             let mut u = RoaringBitmap::new();
             for kw in keywords {
-                if let Some(bmp) = unique.keyword_bitmaps().get(kw) {
+                if let Some(bmp) = map.get(kw) {
                     u |= bmp;
                 }
             }
@@ -544,11 +525,7 @@ fn unique_keyword_bitmap(
         KeywordMode::And => {
             let mut acc: Option<RoaringBitmap> = None;
             for kw in keywords {
-                let bmp = unique
-                    .keyword_bitmaps()
-                    .get(kw)
-                    .cloned()
-                    .unwrap_or_default();
+                let bmp = map.get(kw).cloned().unwrap_or_default();
                 intersect(&mut acc, bmp);
             }
             acc.unwrap_or_default()

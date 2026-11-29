@@ -1083,7 +1083,7 @@ pub fn load_app_state(settings: &Settings) -> Result<AppState> {
 pub fn build_app_state(bundle: LoadedIndexBundle, settings: &Settings) -> Result<AppState> {
     let snapshot = QuerySnapshot::assemble(
         bundle,
-        Some(&settings.artists),
+        &settings.artists,
         settings.formats.as_ref(),
         &settings.collections,
     )?;

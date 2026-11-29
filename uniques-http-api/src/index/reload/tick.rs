@@ -29,7 +29,7 @@ pub(super) async fn reload_tick(
         let bundle = source.load_bundle()?;
         QuerySnapshot::assemble(
             bundle,
-            Some(&artists_settings),
+            &artists_settings,
             formats_settings.as_ref(),
             &collections_settings,
         )

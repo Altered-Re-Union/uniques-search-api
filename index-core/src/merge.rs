@@ -539,16 +539,10 @@ fn merge_id_gd(
     for id in all_ids {
         let rel = Path::new("id_gd").join(format!("{id}.roar"));
         let merged = merge_bitmap_files(plan, sources, &rel)?;
-        if merged.is_empty() {
-            continue;
-        }
-
         let out_path = out_dir.join(format!("{id}.roar"));
-        let mut bytes = Vec::new();
-        merged.serialize_into(&mut bytes)?;
-        let len = bytes.len() as u64;
-        fs::write(&out_path, bytes)?;
-        sizes.insert(id, len);
+        if let Some(len) = crate::roar_io::write_roar_if_nonempty(&out_path, &merged)? {
+            sizes.insert(id, len);
+        }
     }
 
     // Merge per-effect-line idGd bitmaps (if present in any source).
@@ -671,15 +665,10 @@ fn merge_stats(out: &Path, plan: &MergePlan, sources: &[SourceIndex]) -> Result<
             let file_name = format!("{value:02}.roar");
             let rel = Path::new("stats").join(field.dir_name()).join(&file_name);
             let merged = merge_bitmap_files(plan, sources, &rel)?;
-            if merged.is_empty() {
-                continue;
-            }
-
             let out_path = field_dir.join(&file_name);
-            let mut bytes = Vec::new();
-            merged.serialize_into(&mut bytes)?;
-            fs::write(out_path, bytes)?;
-            counts.insert(value, merged.len());
+            if crate::roar_io::write_roar_if_nonempty(&out_path, &merged)?.is_some() {
+                counts.insert(value, merged.len());
+            }
         }
 
         field_summaries.push(StatFieldSummaryOut {

@@ -5,42 +5,25 @@ use axum::Json;
 
 use crate::http::api::cards::parse::{parse_match_count, parse_query_multimap};
 use crate::http::api::error::{bad_request, map_query_error, ApiResult};
-use crate::http::api::search::parse_request as parse_search_request;
+use crate::http::api::search::{parse_kind, parse_request as parse_search_request};
 use crate::http::ServerState;
-use crate::index::search_bitmaps;
+use crate::index::{search_bitmaps, KindFilter};
 use crate::index::unified_effects::{ReachableIdGdQuery, Region};
 
 use super::filtered::{other_two_buckets, parse_editing};
 use super::models::EffectsFilteredResponse;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EffectsKind {
-    All,
-    Unique,
-    NonUnique,
-}
 
 pub async fn get_effects_v2(
     State(server): State<ServerState>,
     RawQuery(query): RawQuery,
 ) -> ApiResult<Response> {
     let params = parse_query_multimap(query.as_deref())?;
-    let mut scope = EffectsKind::All;
-    if let Some(kinds) = params.get("kind") {
-        for raw in kinds {
-            scope = match raw.trim().to_ascii_lowercase().as_str() {
-                "unique" | "uniques" => EffectsKind::Unique,
-                "nonunique" | "non-unique" | "non_unique" | "nonuniques" => EffectsKind::NonUnique,
-                "all" | "unified" | "" => EffectsKind::All,
-                other => return Err(bad_request(format!("unknown kind '{other}'"))),
-            };
-        }
-    }
+    let scope = parse_kind(&params)?;
     let snapshot = server.app.snapshot();
     let body = match scope {
-        EffectsKind::Unique => snapshot.index.effects_body().as_ref().clone(),
-        EffectsKind::NonUnique => snapshot.effects.nonunique_effects_body().as_ref().clone(),
-        EffectsKind::All => snapshot.effects.effects_body().as_ref().clone(),
+        KindFilter::UniqueOnly => snapshot.index.effects_body().as_ref().clone(),
+        KindFilter::NonUniqueOnly => snapshot.effects.nonunique_effects_body().as_ref().clone(),
+        KindFilter::All => snapshot.effects.effects_body().as_ref().clone(),
     };
     Ok((
         StatusCode::OK,

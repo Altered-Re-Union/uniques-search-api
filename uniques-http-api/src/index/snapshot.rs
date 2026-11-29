@@ -55,25 +55,11 @@ impl QuerySnapshot {
     /// and derived lookup caches so unbound snapshots are unrepresentable.
     pub fn assemble(
         mut bundle: crate::index::loader::LoadedIndexBundle,
-        artists_settings: Option<&ArtistsSettings>,
+        artists_settings: &ArtistsSettings,
         formats_settings: Option<&FormatsSettings>,
         collections_settings: &CollectionsSettings,
     ) -> Result<Self> {
-        match artists_settings {
-            Some(settings) => bundle.bind_artist_credits(settings)?,
-            None => {
-                let credits = bundle
-                    .artist_credits
-                    .as_ref()
-                    .map(index_core::artist_credits::ArtistCredits::from_file)
-                    .unwrap_or_default();
-                crate::index::loader::bind_artist_credits(
-                    &mut bundle.index,
-                    bundle.nonunique.as_mut(),
-                    credits,
-                );
-            }
-        }
+        bundle.bind_artist_credits(artists_settings)?;
         let crate::index::loader::LoadedIndexBundle {
             mut index,
             mut nonunique,

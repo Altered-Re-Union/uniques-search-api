@@ -579,15 +579,8 @@ impl NonUniqueIndex {
             let mut translations = BTreeMap::new();
             for locale in LOCALES {
                 let raw = fragment_text_for_locale(frag, locale);
-                let text = if parsed_type == Some(EffectElementType::Output)
-                    || element_type == EffectElementType::Output.as_str()
-                {
-                    strip_trailing_reminder(raw)
-                } else {
-                    raw
-                };
-                if !text.is_empty() && !crate::effect_text::is_empty_sentinel(text) {
-                    translations.insert(locale.to_string(), text.to_string());
+                if !raw.is_empty() && !crate::effect_text::is_empty_sentinel(raw) {
+                    translations.insert(locale.to_string(), raw.to_string());
                 }
             }
             entries.push(NonUniqueIdGdEntry {

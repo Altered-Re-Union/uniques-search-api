@@ -1396,3 +1396,89 @@ async fn effects_filtered_honors_match_count_and_echo_line_stays_one() {
         .collect();
     assert_eq!(echo_lines, vec![1, 1]);
 }
+
+#[tokio::test]
+async fn nonunique_abilities_preserve_trailing_reminder_while_effects_catalog_strips_it_and_supports_kind_both() {
+    let root_dir = std::env::temp_dir().join(format!("unified_rem_{}", uuid::Uuid::new_v4()));
+    let _guard = TempGuard(root_dir.clone());
+    fs::create_dir_all(&root_dir).unwrap();
+    let idx_dir = root_dir.join("idx");
+    let bundle_dir = idx_dir.join("CORE");
+    copy_dir_recursive(Path::new(FIXTURE_INDEX), &bundle_dir);
+
+    let cardsdata = root_dir.join("cardsdata");
+    let csv_root = cardsdata.join("data").join("csv");
+    let core_dir = csv_root.join("NonUnique").join("CORE");
+    fs::create_dir_all(&core_dir).unwrap();
+    fs::write(
+        csv_root.join("Sets.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCORE,Core,Coeur,,,\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("Artists.csv"), "Id,NickName\n7,Artist\n").unwrap();
+    fs::write(
+        csv_root.join("CardTypes.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCHARACTER,Character,Personnage,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardFamilies.csv"),
+        "Id,Reference,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n1,F1,CHARACTER,Alpha,Alpha,,,\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("CardFamilySubTypes.csv"), "CardFamilyId,CardSubTypeReference\n").unwrap();
+    fs::write(csv_root.join("CardSubTypes.csv"), "Reference,Name_en_US\n").unwrap();
+    fs::write(
+        csv_root.join("Keywords.csv"),
+        "Reference,DisplayWeb_en_US,DisplayWeb_fr_FR,DisplayWeb_es_ES,DisplayWeb_de_DE,DisplayWeb_it_IT\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("Factions.csv"), "Reference,Name_en_US\nAX,Axiom\n").unwrap();
+    fs::write(
+        csv_root.join("EffectFragments.csv"),
+        "IdGd,Type,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n\
+24,TRIGGER,,MAIN_EFFECT,{J},{J},{J},{J},{J}\n\
+950,OUTPUT,,,Draw a card. (Put it into your hand.),Piochez une carte. (Mettez-la en main.),,,\n",
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("NonUniquePrints.csv"),
+        "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n\
+1,ALT_CORE_B_AX_01_C,1,CORE,AX,C,B,0,7,BTG-001-C,1,1,1,1,1,,,0,0,0\n",
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("PrintEffectFragments.csv"),
+        "PrintId,DisplayIndex,TriggerId,ConditionId,EffectId\n\
+1,0,24,,950\n",
+    )
+    .unwrap();
+
+    build_nonunique_index(&cardsdata, &["CORE".to_string()], &idx_dir).unwrap();
+    let mut settings = ServerState::for_test(load_index(Path::new(FIXTURE_INDEX)).unwrap())
+        .settings
+        .as_ref()
+        .clone();
+    settings.index.path = Some(bundle_dir.to_string_lossy().into_owned());
+    let server = ServerState::for_test(load_app_state(&settings).unwrap());
+
+    // CardV2.abilities[].output.text must preserve the trailing reminder just like mainEffect.
+    let (status, card) = get_json(&server, "/api/v2/card/ALT_CORE_B_AX_01_C").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        card["abilities"][0]["output"]["text"]["en_US"],
+        "Draw a card. (Put it into your hand.)"
+    );
+
+    // /api/v2/effects?kind=both must succeed (consistent with /api/v2/search?kind=both)
+    // and strip trailing reminders from output labels.
+    let (status, effects) = get_json(&server, "/api/v2/effects?kind=both").await;
+    assert_eq!(status, 200, "effects: {effects}");
+    let out_entry = effects["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["idGd"] == 950)
+        .expect("950 in /api/v2/effects");
+    assert_eq!(out_entry["text"]["en_US"], "Draw a card.");
+}

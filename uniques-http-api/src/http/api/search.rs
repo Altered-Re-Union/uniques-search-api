@@ -1156,7 +1156,7 @@ fn parse_variations(params: &QueryMultiMap) -> ApiResult<Vec<VariationKind>> {
     Ok(out)
 }
 
-fn parse_kind(params: &QueryMultiMap) -> ApiResult<KindFilter> {
+pub(crate) fn parse_kind(params: &QueryMultiMap) -> ApiResult<KindFilter> {
     match get_first(params, "kind") {
         Some(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
             "all" | "both" | "unified" => Ok(KindFilter::All),
