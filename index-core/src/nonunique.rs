@@ -257,14 +257,14 @@ struct IdGdMeta {
     card_types: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum NonUniqueLineKey {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NonUniqueLineKey {
     Main(u8),
     Echo,
 }
 
 impl NonUniqueLineKey {
-    fn suffix(self) -> String {
+    pub fn suffix(self) -> String {
         match self {
             Self::Main(n) => format!("m{n}"),
             Self::Echo => "ec".to_string(),

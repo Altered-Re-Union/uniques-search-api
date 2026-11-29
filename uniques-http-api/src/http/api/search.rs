@@ -143,7 +143,7 @@ fn respond_search(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
             }
             PickedCard::Unique(card_index) => {
                 let card = snapshot
-                    .hydrate_unique(card_index, true, req.debug_bga_trigram)
+                    .hydrate_unique(card_index, req.debug_bga_trigram)
                     .map_err(map_query_error)?;
                 cards.push(SearchCard::Unique { card });
             }

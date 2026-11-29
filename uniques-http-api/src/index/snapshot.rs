@@ -107,25 +107,22 @@ impl QuerySnapshot {
         }
     }
 
-    /// Hydrate one unique `CardV2` by bit index, optionally enriching with unified-search metadata
+    /// Hydrate one unique `CardV2` by bit index, enriched with unified-search metadata
     /// (`rarity`, `cardType`, status flags, `legalFormats`).
     pub(crate) fn hydrate_unique(
         &self,
         card_index: u32,
-        enrich: bool,
         debug_bga_trigram: bool,
     ) -> Result<CardV2, QueryError> {
         let index = self.index.as_ref();
         let mut card = card_v2_from_index(index, card_index, debug_bga_trigram)?;
-        if enrich {
-            enrich_unique_card_v2(
-                &mut card,
-                card_index,
-                index,
-                self.nonunique.as_deref(),
-                self.formats.as_ref(),
-            );
-        }
+        enrich_unique_card_v2(
+            &mut card,
+            card_index,
+            index,
+            self.nonunique.as_deref(),
+            self.formats.as_ref(),
+        );
         Ok(card)
     }
 
@@ -172,7 +169,7 @@ impl QuerySnapshot {
             )));
         }
 
-        self.hydrate_unique(card_index, true, debug_bga_trigram)
+        self.hydrate_unique(card_index, debug_bga_trigram)
             .map_err(CardLookupError::Query)
     }
 

@@ -7,7 +7,7 @@ use crate::idgd_collapse::{
 };
 use anyhow::{anyhow, Context, Result};
 use roaring::RoaringBitmap;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -24,18 +24,11 @@ pub struct MergeSummary {
     pub total_bit_span: u32,
 }
 
-#[derive(Debug, Deserialize)]
-struct BuildManifest {
-    set: String,
-    card_count: u32,
-    total_bit_span: u32,
-}
-
 #[derive(Debug)]
 struct SourceIndex {
     set: String,
     dir: PathBuf,
-    manifest: BuildManifest,
+    manifest: crate::schema::IndexManifest,
     catalog: Catalog,
     family_ids: HashSet<String>,
 }
@@ -167,7 +160,7 @@ fn load_sources(index_dir: &Path, sets: &[String]) -> Result<Vec<SourceIndex>> {
 
         let manifest_text = fs::read_to_string(&manifest_path)
             .with_context(|| format!("read {}", manifest_path.display()))?;
-        let manifest: BuildManifest = serde_json::from_str(&manifest_text)
+        let manifest: crate::schema::IndexManifest = serde_json::from_str(&manifest_text)
             .with_context(|| format!("parse {}", manifest_path.display()))?;
         if manifest.set != *set {
             return Err(anyhow!(
@@ -737,14 +730,8 @@ fn merge_factions(out: &Path, plan: &MergePlan, sources: &[SourceIndex]) -> Resu
 
 #[derive(Debug, Serialize)]
 struct MergeManifestOut {
-    version: u32,
-    set: String,
-    kind: String,
-    built_at_secs: u64,
-    card_count: u32,
-    id_gd_count: usize,
-    total_bit_span: u32,
-    family_count: usize,
+    #[serde(flatten)]
+    manifest: crate::schema::IndexManifest,
     merge: MergeManifestMergeOut,
 }
 
@@ -791,14 +778,16 @@ fn write_manifest(
     }
 
     let manifest = MergeManifestOut {
-        version: 1,
-        set: merged_set_name.to_string(),
-        kind: "merge".to_string(),
-        built_at_secs,
-        card_count,
-        id_gd_count,
-        total_bit_span,
-        family_count,
+        manifest: crate::schema::IndexManifest {
+            version: 1,
+            set: merged_set_name.to_string(),
+            kind: Some("merge".to_string()),
+            built_at_secs,
+            card_count,
+            id_gd_count: id_gd_count as u64,
+            total_bit_span,
+            family_count: family_count as u64,
+        },
         merge: MergeManifestMergeOut {
             index_dir: index_dir.display().to_string(),
             source_sets: set_order.to_vec(),

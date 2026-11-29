@@ -39,11 +39,7 @@ pub struct NonUniqueCostRelationBitmaps {
     pub recall_higher: RoaringBitmap,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NonUniqueEffectLine {
-    Main(u8),
-    Echo,
-}
+pub type NonUniqueEffectLine = index_core::nonunique::NonUniqueLineKey;
 
 #[derive(Debug, Clone, Default)]
 pub struct NonUniqueSortIndex {
@@ -478,20 +474,22 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
             if line > max_main_lines {
                 max_main_lines = line;
             }
-            let rel = format!("nonunique/id_gd/{}_m{line}.roar", entry.id_gd);
+            let line_key = NonUniqueEffectLine::Main(line);
+            let rel = format!("nonunique/id_gd/{}_{}.roar", entry.id_gd, line_key.suffix());
             if storage.has_file(&rel) {
                 let bmp = read_roar(storage, &rel)?;
                 if !bmp.is_empty() {
-                    id_gd_per_line.insert((entry.id_gd, NonUniqueEffectLine::Main(line)), bmp);
+                    id_gd_per_line.insert((entry.id_gd, line_key), bmp);
                 }
             }
         }
         if entry.is_echo {
-            let rel = format!("nonunique/id_gd/{}_ec.roar", entry.id_gd);
+            let line_key = NonUniqueEffectLine::Echo;
+            let rel = format!("nonunique/id_gd/{}_{}.roar", entry.id_gd, line_key.suffix());
             if storage.has_file(&rel) {
                 let bmp = read_roar(storage, &rel)?;
                 if !bmp.is_empty() {
-                    id_gd_per_line.insert((entry.id_gd, NonUniqueEffectLine::Echo), bmp);
+                    id_gd_per_line.insert((entry.id_gd, line_key), bmp);
                 }
             }
         }
