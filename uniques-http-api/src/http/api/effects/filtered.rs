@@ -1,14 +1,5 @@
-use roaring::RoaringBitmap;
-
-use index_core::bitmap::EffectLine;
-
 use crate::http::api::error::{bad_request, ApiResult};
-use crate::index::UniquesIndex;
-
-use super::models::{Part, Region};
-
-pub(crate) const MAIN_LINES: [EffectLine; 3] = [EffectLine::M1, EffectLine::M2, EffectLine::M3];
-pub(crate) const SUPPORT_LINES: [EffectLine; 1] = [EffectLine::Ec];
+use crate::index::unified_effects::{Part, Region};
 
 pub(crate) fn parse_editing(editing: &str) -> ApiResult<(Part, Region)> {
     let (part_str, slot_str) = editing.split_once(':').ok_or_else(|| {
@@ -50,15 +41,4 @@ pub(crate) fn other_two_buckets(part: Part, t: &[u32], c: &[u32], o: &[u32]) -> 
         Part::Condition => (t.to_vec(), o.to_vec()),
         Part::Output => (t.to_vec(), c.to_vec()),
     }
-}
-
-pub(crate) fn union_on_line(state: &UniquesIndex, line: EffectLine, ids: &[u32]) -> RoaringBitmap {
-    let mut out = RoaringBitmap::new();
-    for &id in ids {
-        let resolved = state.resolve_id_gd(id);
-        if let Some(bm) = state.id_gd_per_line().get(&(resolved, line)) {
-            out |= bm;
-        }
-    }
-    out
 }

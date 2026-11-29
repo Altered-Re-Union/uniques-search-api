@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use roaring::RoaringBitmap;
 use serde::Serialize;
 
 use index_core::faction_index::Faction;
@@ -111,7 +110,7 @@ pub struct CardV2 {
     #[serde(rename = "debug_bga_trigram", skip_serializing_if = "Option::is_none")]
     pub debug_bga_trigram: Option<String>,
     /// Structured effect lines (trigger / condition / output idGd elements), main lines first then
-    /// echo. Only known for uniques (from `cards.bin`); omitted when empty.
+    /// echo, populated for both unique and non-unique prints when present; omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub abilities: Vec<CardAbilityV2>,
 }
@@ -242,47 +241,6 @@ pub(crate) enum CostPredicate {
     Exact(u8),
     AnyOf(Vec<u8>),
     RangeBounds(Vec<(CompareOp, u8)>),
-}
-
-impl CostPredicate {
-    /// Evaluate this predicate against any 0..=15 bucket provider, shared by unique and non-unique
-    /// query paths.
-    pub(crate) fn evaluate(
-        &self,
-        mut get_bucket: impl FnMut(u8) -> Option<RoaringBitmap>,
-    ) -> RoaringBitmap {
-        let mut out = RoaringBitmap::new();
-        match self {
-            CostPredicate::Exact(v) => {
-                if let Some(bmp) = get_bucket(*v) {
-                    out |= bmp;
-                }
-            }
-            CostPredicate::AnyOf(values) => {
-                for &v in values {
-                    if let Some(bmp) = get_bucket(v) {
-                        out |= bmp;
-                    }
-                }
-            }
-            CostPredicate::RangeBounds(bounds) => {
-                for candidate in 0u8..=15u8 {
-                    let keep = bounds.iter().all(|(op, value)| match op {
-                        CompareOp::Gt => candidate > *value,
-                        CompareOp::Gte => candidate >= *value,
-                        CompareOp::Lt => candidate < *value,
-                        CompareOp::Lte => candidate <= *value,
-                    });
-                    if keep {
-                        if let Some(bmp) = get_bucket(candidate) {
-                            out |= bmp;
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

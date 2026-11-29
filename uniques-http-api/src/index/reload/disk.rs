@@ -11,10 +11,17 @@ use crate::index::loader::{
 
 use super::source::IndexSource;
 
+#[derive(Clone, Copy)]
+struct CachedArchiveVersion {
+    modified: Option<SystemTime>,
+    file_len: u64,
+    built_at_secs: u64,
+}
+
 #[derive(Clone)]
 pub struct DiskIndexSource {
     index_dir: PathBuf,
-    archive_version_cache: Arc<Mutex<Option<(Option<SystemTime>, u64, u64)>>>,
+    archive_version_cache: Arc<Mutex<Option<CachedArchiveVersion>>>,
 }
 
 impl DiskIndexSource {
@@ -32,18 +39,23 @@ impl IndexSource for DiskIndexSource {
         // so unchanged polls avoid decompressing hundreds of MBs on every reload tick.
         if let Ok(meta) = fs::metadata(&self.index_dir) {
             if meta.is_file() {
-                let sig = (meta.modified().ok(), meta.len());
-                if let Some((cached_mtime, cached_len, version)) =
+                let modified = meta.modified().ok();
+                let file_len = meta.len();
+                if let Some(cached) =
                     *self.archive_version_cache.lock().unwrap_or_else(|e| e.into_inner())
                 {
-                    if cached_mtime == sig.0 && cached_len == sig.1 {
-                        return Ok(version);
+                    if cached.modified == modified && cached.file_len == file_len {
+                        return Ok(cached.built_at_secs);
                     }
                 }
-                let version = read_manifest_from_local_path(&self.index_dir)?.built_at_secs;
+                let built_at_secs = read_manifest_from_local_path(&self.index_dir)?.built_at_secs;
                 *self.archive_version_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((sig.0, sig.1, version));
-                return Ok(version);
+                    Some(CachedArchiveVersion {
+                        modified,
+                        file_len,
+                        built_at_secs,
+                    });
+                return Ok(built_at_secs);
             }
         }
         Ok(read_manifest_from_local_path(&self.index_dir)?.built_at_secs)

@@ -30,7 +30,7 @@ pub fn build_unified_effects_list(
     let mut output: BTreeMap<u32, EffectPartWithRegion> = BTreeMap::new();
 
     for entry in &unique_catalog.entries {
-        if is_pure_reminder_entry_translations(&entry.translations) {
+        if is_pure_reminder_translations(&entry.translations) {
             continue;
         }
         let target = match entry.element_type.as_str() {
@@ -45,7 +45,7 @@ pub fn build_unified_effects_list(
     if let Some(nu_entries) = nonunique_entries {
         let aliases = index_core::idgd_collapse::IdGdAliasMap::from_catalog(unique_catalog);
         for entry in nu_entries {
-            if is_pure_reminder_plain_translations(&entry.translations) {
+            if is_pure_reminder_translations(&entry.translations) {
                 continue;
             }
             let canon_id = aliases.resolve(entry.id_gd);
@@ -118,25 +118,38 @@ pub fn serialize_effects_list(response: &EffectsListResponse) -> anyhow::Result<
     Ok(Bytes::from(bytes))
 }
 
-pub(super) fn is_pure_reminder_entry_translations(translations: &BTreeMap<String, LocaleText>) -> bool {
-    translations
-        .get("en_US")
-        .is_some_and(|t| is_pure_reminder_text(&t.text))
+pub(crate) trait TranslationText {
+    fn as_str(&self) -> &str;
 }
 
-pub(super) fn is_pure_reminder_plain_translations(translations: &BTreeMap<String, String>) -> bool {
-    translations
-        .get("en_US")
-        .is_some_and(|s| is_pure_reminder_text(s))
+impl TranslationText for String {
+    fn as_str(&self) -> &str {
+        self.as_str()
+    }
 }
 
-fn clean_plain_translations(
-    translations: &BTreeMap<String, String>,
+impl TranslationText for LocaleText {
+    fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+pub(crate) fn is_pure_reminder_translations<T: TranslationText>(
+    translations: &BTreeMap<String, T>,
+) -> bool {
+    translations
+        .get("en_US")
+        .is_some_and(|t| is_pure_reminder_text(t.as_str()))
+}
+
+fn clean_translations<T: TranslationText>(
+    translations: &BTreeMap<String, T>,
     element_type: &str,
 ) -> BTreeMap<String, String> {
     translations
         .iter()
-        .map(|(locale, text)| {
+        .map(|(locale, t)| {
+            let text = t.as_str();
             let cleaned = if element_type == "OUTPUT" {
                 strip_trailing_reminder(text)
             } else {
@@ -147,10 +160,17 @@ fn clean_plain_translations(
         .collect()
 }
 
+fn clean_plain_translations(
+    translations: &BTreeMap<String, String>,
+    element_type: &str,
+) -> BTreeMap<String, String> {
+    clean_translations(translations, element_type)
+}
+
 fn effect_part_with_region(entry: &IdGdCatalogEntry) -> EffectPartWithRegion {
     EffectPartWithRegion {
         id_gd: entry.id_gd,
-        text: translations_to_text(&entry.translations, &entry.element_type),
+        text: clean_translations(&entry.translations, &entry.element_type),
         is_echo: entry.is_echo,
         is_main: entry.is_main,
         duplicated_id_gd: entry.duplicated_id_gd.clone(),
@@ -158,23 +178,6 @@ fn effect_part_with_region(entry: &IdGdCatalogEntry) -> EffectPartWithRegion {
         // Every unique card in Altered is a Character.
         card_types: vec!["CHARACTER".to_string()],
     }
-}
-
-fn translations_to_text(
-    translations: &BTreeMap<String, LocaleText>,
-    element_type: &str,
-) -> BTreeMap<String, String> {
-    translations
-        .iter()
-        .map(|(locale, t)| {
-            let cleaned = if element_type == "OUTPUT" {
-                strip_trailing_reminder(&t.text)
-            } else {
-                t.text.trim()
-            };
-            (locale.clone(), cleaned.to_string())
-        })
-        .collect()
 }
 
 #[cfg(test)]

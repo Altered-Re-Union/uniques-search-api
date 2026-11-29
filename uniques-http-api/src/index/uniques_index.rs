@@ -59,9 +59,11 @@ pub struct UniquesIndex {
     /// inside family spans.
     pub present_cards: RoaringBitmap,
     pub effects_body: Arc<Bytes>,
-    /// Precomputed `(id_gd, normalized search keys)` across all locales (including localized
-    /// keyword expansions when `keywords.json` is bound), used by `bitmap_for_effect_text`.
-    pub effect_text_search_keys: Vec<(u32, Vec<String>)>,
+    /// Precomputed `(id_gd, normalized search keys)` per locale (including localized keyword
+    /// expansions when `keywords.json` is bound), used by `bitmap_for_effect_text` & `bitmap_for_free_text`.
+    pub effect_keys_by_locale: BTreeMap<String, Vec<(u32, Vec<String>)>>,
+    /// Canonical expanded `search_key` per `(id_gd, locale)` for phase-2 multi-fragment phrase checks.
+    pub effect_expanded_by_id_locale: BTreeMap<(u32, String), String>,
     /// Precomputed canonical keyword bitmaps (including `"ECHO"` from `EffectLine::Ec`), derived
     /// once at load time via `index_core::effect_text`.
     pub keyword_bitmaps: BTreeMap<String, RoaringBitmap>,
@@ -111,48 +113,160 @@ impl UniquesIndex {
         self.id_gd_aliases.resolve(id)
     }
 
-    pub fn equivalent_id_gds(&self, id: u32) -> Vec<u32> {
-        self.id_gd_aliases.equivalent_ids(id)
-    }
-
-    /// Rebuild `effect_text_search_keys` with localized keyword display expansions (e.g.
+    /// Rebuild per-locale effect-text search keys with localized keyword display expansions (e.g.
     /// `[RESUPPLY]` -> `Ravitaillez`, `[ANCHORED]` -> `Ancré`) so `effectText` and `q` match
     /// unique cards in every locale consistently with non-unique prints.
     pub fn bind_effect_text_keywords(
         &mut self,
         keywords_i18n: &BTreeMap<String, BTreeMap<String, String>>,
     ) {
-        self.effect_text_search_keys =
+        let (by_locale, expanded) =
             build_effect_text_search_keys(&self.idgd_catalog, Some(keywords_i18n));
+        self.effect_keys_by_locale = by_locale;
+        self.effect_expanded_by_id_locale = expanded;
     }
 
-    /// Unique cards whose effect fragments match every term of `query` (case/accent/punctuation-
-    /// insensitive via [`crate::index::text_search::SearchQuery`]). Each term is resolved against
-    /// precomputed `effect_text_search_keys` and unioned across whole-card bitmaps, then
-    /// intersected across all terms — sub-millisecond over millions of uniques.
+    fn bitmap_for_effect_text_in_locale(&self, locale: &str, term: &str) -> RoaringBitmap {
+        let Some(entries) = self.effect_keys_by_locale.get(locale) else {
+            return RoaringBitmap::new();
+        };
+        let mut out = RoaringBitmap::new();
+        for (id_gd, keys) in entries {
+            if keys.iter().any(|k| k.contains(term)) {
+                if let Some(bmp) = self.id_gd_whole.get(id_gd) {
+                    out |= bmp;
+                }
+            }
+        }
+        // Quoted multi-word phrases may span adjacent fragments (e.g., Trigger + Condition/Output
+        // or consecutive effect lines). Use word-level candidates and verify on CompactCardView.
+        if term.contains(' ') {
+            let words: Vec<&str> = term.split_whitespace().collect();
+            if words.len() >= 2 {
+                let mut candidates: Option<RoaringBitmap> = None;
+                for &w in &words {
+                    let mut word_bmp = RoaringBitmap::new();
+                    for (id_gd, keys) in entries {
+                        if keys.iter().any(|k| k.contains(w)) {
+                            if let Some(bmp) = self.id_gd_whole.get(id_gd) {
+                                word_bmp |= bmp;
+                            }
+                        }
+                    }
+                    candidates = Some(match candidates {
+                        Some(cur) => cur & word_bmp,
+                        None => word_bmp,
+                    });
+                    if candidates.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                        break;
+                    }
+                }
+                if let Some(mut cand) = candidates {
+                    cand -= &out;
+                    for card_index in cand.iter() {
+                        if self.card_effect_text_matches_phrase(card_index, locale, term) {
+                            out.insert(card_index);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn card_effect_text_matches_phrase(&self, card_index: u32, locale: &str, phrase: &str) -> bool {
+        let Some(view) = self.card_view(card_index) else {
+            return false;
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for group in [
+            view.main_effect_group(0),
+            view.main_effect_group(1),
+            view.main_effect_group(2),
+            view.echo_effect(),
+        ] {
+            for id in group {
+                if id == 0 {
+                    continue;
+                }
+                let resolved = self.resolve_id_gd(id as u32);
+                if let Some(text) = self
+                    .effect_expanded_by_id_locale
+                    .get(&(resolved, locale.to_string()))
+                {
+                    if !text.is_empty() {
+                        parts.push(text.as_str());
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            return false;
+        }
+        parts.join(" ").contains(phrase)
+    }
+
+    /// Unique cards whose effect fragments match every term of `query` in **one same locale**
+    /// (case/accent/punctuation-insensitive via [`crate::index::text_search::SearchQuery`]).
     pub fn bitmap_for_effect_text(&self, query: &str) -> RoaringBitmap {
         let Some(parsed) = crate::index::text_search::SearchQuery::parse(query) else {
             return self.present_cards.clone();
         };
-        let mut acc: Option<RoaringBitmap> = None;
-        for term in parsed.terms() {
-            let mut term_bmp = RoaringBitmap::new();
-            for (id_gd, keys) in &self.effect_text_search_keys {
-                if keys.iter().any(|k| k.contains(term.as_str())) {
-                    if let Some(bmp) = self.id_gd_whole.get(id_gd) {
-                        term_bmp |= bmp;
-                    }
+        let mut out = RoaringBitmap::new();
+        for locale in self.effect_keys_by_locale.keys() {
+            let mut acc: Option<RoaringBitmap> = None;
+            for term in parsed.terms() {
+                let term_bmp = self.bitmap_for_effect_text_in_locale(locale, term.as_str());
+                acc = Some(match acc {
+                    Some(cur) => cur & term_bmp,
+                    None => term_bmp,
+                });
+                if acc.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                    break;
                 }
             }
-            acc = Some(match acc {
-                Some(cur) => cur & term_bmp,
-                None => term_bmp,
-            });
-            if acc.as_ref().is_some_and(RoaringBitmap::is_empty) {
-                break;
+            if let Some(lb) = acc {
+                out |= lb;
             }
         }
-        acc.unwrap_or_default()
+        out
+    }
+
+    /// Free-text `q` for `/api/v2/search`: matches if every term is found across the card's name
+    /// or effect text in **one same locale**, or if `query` matches an exact reference or exact
+    /// collector number.
+    pub fn bitmap_for_free_text(&self, query: &str) -> RoaringBitmap {
+        let mut out = index_core::build_bitmap_from_ref_strs_lenient(&self.catalog, &[query]);
+        for card_index in self.resolve_card_indices_by_collector_number(query) {
+            out.insert(card_index);
+        }
+        let Some(parsed) = crate::index::text_search::SearchQuery::parse(query) else {
+            return self.present_cards.clone();
+        };
+        let mut locales: std::collections::BTreeSet<&str> =
+            self.effect_keys_by_locale.keys().map(String::as_str).collect();
+        locales.extend(self.name_search_index.locales());
+
+        for locale in locales {
+            let mut acc: Option<RoaringBitmap> = None;
+            for term in parsed.terms() {
+                let mut term_bmp = self
+                    .name_search_index
+                    .bitmap_for_locale_term(&self.catalog, locale, term.as_str());
+                term_bmp |= self.bitmap_for_effect_text_in_locale(locale, term.as_str());
+                acc = Some(match acc {
+                    Some(cur) => cur & term_bmp,
+                    None => term_bmp,
+                });
+                if acc.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                    break;
+                }
+            }
+            if let Some(lb) = acc {
+                out |= lb;
+            }
+        }
+        out
     }
 
     pub fn stats_summary(&self) -> &StatsSummary {
@@ -311,7 +425,8 @@ impl UniquesIndex {
             collector_number_lookup_index,
             present_cards: RoaringBitmap::new(),
             effects_body: Arc::new(Bytes::from_static(b"[]")),
-            effect_text_search_keys: Vec::new(),
+            effect_keys_by_locale: BTreeMap::new(),
+            effect_expanded_by_id_locale: BTreeMap::new(),
             keyword_bitmaps: BTreeMap::new(),
             artist_credits: Default::default(),
         }
@@ -485,46 +600,74 @@ pub(crate) fn build_unique_keyword_bitmaps(
     out
 }
 
-/// Precompute normalized effect-text search keys per `id_gd` across all locales, including
-/// localized keyword expansions when `keywords_i18n` (`nonunique/keywords.json`) is available.
+/// Precompute normalized effect-text search keys per locale and `id_gd`, including localized
+/// keyword expansions when `keywords_i18n` (`nonunique/keywords.json`) is available. Keyword
+/// fallback translations for locales missing from `entry.translations` are placed strictly in
+/// their own locale bucket so cross-locale queries never match.
+#[allow(clippy::type_complexity)]
 pub(crate) fn build_effect_text_search_keys(
     catalog: &IdGdCatalog,
     keywords_i18n: Option<&BTreeMap<String, BTreeMap<String, String>>>,
-) -> Vec<(u32, Vec<String>)> {
-    let mut out = Vec::with_capacity(catalog.entries.len());
+) -> (
+    BTreeMap<String, Vec<(u32, Vec<String>)>>,
+    BTreeMap<(u32, String), String>,
+) {
+    let mut by_locale: BTreeMap<String, Vec<(u32, Vec<String>)>> = BTreeMap::new();
+    let mut expanded_map: BTreeMap<(u32, String), String> = BTreeMap::new();
+
     for entry in &catalog.entries {
-        let mut keys = Vec::new();
+        let mut per_loc: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (locale, t) in &entry.translations {
             let raw = t.text.trim();
             if raw.is_empty() || index_core::effect_text::is_empty_sentinel(raw) {
                 continue;
             }
             let raw_key = crate::index::text_search::search_key(raw);
-            if !raw_key.is_empty() && !keys.contains(&raw_key) {
-                keys.push(raw_key);
+            if !raw_key.is_empty() {
+                let list = per_loc.entry(locale.clone()).or_default();
+                if !list.contains(&raw_key) {
+                    list.push(raw_key.clone());
+                }
             }
             if let Some(kw_map) = keywords_i18n {
                 let expanded = index_core::effect_text::expand_keyword_tokens(raw, locale, kw_map);
                 let exp_key = crate::index::text_search::search_key(&expanded);
-                if !exp_key.is_empty() && !keys.contains(&exp_key) {
-                    keys.push(exp_key);
+                if !exp_key.is_empty() {
+                    expanded_map.insert((entry.id_gd, locale.clone()), exp_key.clone());
+                    let list = per_loc.entry(locale.clone()).or_default();
+                    if !list.contains(&exp_key) {
+                        list.push(exp_key);
+                    }
                 }
                 for token in index_core::effect_text::extract_bracket_tokens(raw) {
                     let norm = token.trim().replace(' ', "_");
-                    if let Some(by_loc) = kw_map.get(token).or_else(|| kw_map.get(norm.as_str())) {
-                        for disp in by_loc.values() {
+                    if let Some(by_kw_loc) = kw_map.get(token).or_else(|| kw_map.get(norm.as_str())) {
+                        for (kw_loc, disp) in by_kw_loc {
+                            if entry.translations.contains_key(kw_loc) {
+                                continue;
+                            }
                             let kw_key = crate::index::text_search::search_key(disp);
-                            if !kw_key.is_empty() && !keys.contains(&kw_key) {
-                                keys.push(kw_key);
+                            if !kw_key.is_empty() {
+                                expanded_map
+                                    .entry((entry.id_gd, kw_loc.clone()))
+                                    .or_insert_with(|| kw_key.clone());
+                                let list = per_loc.entry(kw_loc.clone()).or_default();
+                                if !list.contains(&kw_key) {
+                                    list.push(kw_key);
+                                }
                             }
                         }
                     }
                 }
+            } else if !raw_key.is_empty() {
+                expanded_map.insert((entry.id_gd, locale.clone()), raw_key);
             }
         }
-        if !keys.is_empty() {
-            out.push((entry.id_gd, keys));
+        for (locale, keys) in per_loc {
+            if !keys.is_empty() {
+                by_locale.entry(locale).or_default().push((entry.id_gd, keys));
+            }
         }
     }
-    out
+    (by_locale, expanded_map)
 }

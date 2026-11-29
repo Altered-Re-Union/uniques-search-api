@@ -543,7 +543,7 @@ fn merge_id_gd(
             if !src_path.exists() {
                 continue;
             }
-            let bmp = load_bitmap(&src_path).with_context(|| format!("load {}", src_path.display()))?;
+            let bmp = crate::roar_io::read_roar(&src_path).with_context(|| format!("load {}", src_path.display()))?;
             let mapping = plan.mapping.get(&src.set).expect("mapping exists");
             insert_remapped_bitmap(&mut merged, &bmp, mapping);
         }
@@ -572,7 +572,7 @@ fn merge_id_gd(
                 if !src_path.exists() {
                     continue;
                 }
-                let bmp = load_bitmap(&src_path)
+                let bmp = crate::roar_io::read_roar(&src_path)
                     .with_context(|| format!("load {}", src_path.display()))?;
                 let mapping = plan.mapping.get(&src.set).expect("mapping exists");
                 insert_remapped_bitmap(&mut merged, &bmp, mapping);
@@ -590,10 +590,6 @@ fn merge_id_gd(
     }
 
     Ok((sizes.len(), sizes, meta))
-}
-
-fn load_bitmap(path: &Path) -> Result<RoaringBitmap> {
-    crate::roar_io::read_roar(path)
 }
 
 fn insert_remapped_bitmap(merged: &mut RoaringBitmap, bmp: &RoaringBitmap, mapping: &Mapping) {
@@ -621,7 +617,7 @@ fn merge_bitmap_files(plan: &MergePlan, sources: &[SourceIndex], rel_path: &Path
         if !src_path.exists() {
             continue;
         }
-        let bmp = load_bitmap(&src_path)?;
+        let bmp = crate::roar_io::read_roar(&src_path)?;
         let mapping = plan.mapping.get(&src.set).expect("mapping exists");
         insert_remapped_bitmap(&mut merged, &bmp, mapping);
     }
@@ -710,7 +706,7 @@ fn merge_stats(out: &Path, plan: &MergePlan, sources: &[SourceIndex]) -> Result<
                 if !src_path.exists() {
                     continue;
                 }
-                let bmp = load_bitmap(&src_path)?;
+                let bmp = crate::roar_io::read_roar(&src_path)?;
                 let mapping = plan.mapping.get(&src.set).expect("mapping exists");
                 insert_remapped_bitmap(&mut merged, &bmp, mapping);
             }

@@ -2,10 +2,11 @@ use axum::extract::{Path, RawQuery, State};
 use axum::Json;
 
 use crate::http::api::cards::parse::{parse_query_multimap, parse_request, QueryMultiMap};
-use crate::http::api::error::{map_query_error, ApiResult};
+use crate::http::api::error::{bad_request, map_query_error, not_found, ApiResult};
 use crate::http::ServerState;
 use crate::index::{
     build_bitmap, cards_from_indices, families_from_bitmap, page_cards_v2_sorted,
+    CardLookupError, CardResolveError,
 };
 use super::{CardV2, CardsIter, CardsResponse};
 
@@ -18,7 +19,16 @@ pub async fn get_card_v2(
     let debug_bga_trigram = params.contains_key("debug_bga_trigram");
 
     let snapshot = server.app.snapshot();
-    let card = snapshot.card_by_reference(&reference, debug_bga_trigram)?;
+    let card = snapshot
+        .card_by_reference(&reference, debug_bga_trigram)
+        .map_err(|err| match err {
+            CardLookupError::Resolve(CardResolveError::BadRequest { message }) => {
+                bad_request(message)
+            }
+            CardLookupError::Resolve(CardResolveError::NotFound { message })
+            | CardLookupError::NotFound(message) => not_found(message),
+            CardLookupError::Query(e) => map_query_error(e),
+        })?;
     Ok(Json(card))
 }
 

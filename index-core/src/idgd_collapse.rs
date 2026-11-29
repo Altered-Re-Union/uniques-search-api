@@ -40,19 +40,6 @@ impl IdGdAliasMap {
         self.alias_to_canonical.get(&id).copied().unwrap_or(id)
     }
 
-    /// Return `[canonical, ...aliases]` for `id`, covering both canonical and collapsed alias IDs
-    /// so cross-index lookups (e.g. non-unique bitmaps indexed by pre-collapse `idGd`) never miss.
-    pub fn equivalent_ids(&self, id: u32) -> Vec<u32> {
-        let canonical = self.resolve(id);
-        let mut out = vec![canonical];
-        for (&alias, &canon) in &self.alias_to_canonical {
-            if canon == canonical && alias != canonical {
-                out.push(alias);
-            }
-        }
-        out
-    }
-
     pub fn resolve_ids(&self, ids: &[u32]) -> Vec<u32> {
         let mut out = Vec::with_capacity(ids.len());
         for &id in ids {
@@ -239,14 +226,6 @@ pub fn remap_cards_bin_file(path: &Path, remap: &BTreeMap<u32, u32>) -> Result<(
     Ok(())
 }
 
-fn load_bitmap(path: &Path) -> Result<RoaringBitmap> {
-    crate::roar_io::read_roar(path)
-}
-
-fn write_bitmap(path: &Path, bitmap: &RoaringBitmap) -> Result<u64> {
-    crate::roar_io::write_roar(path, bitmap)
-}
-
 /// Collapse duplicate-text idGd bitmaps on disk after merge; returns merge-time remap.
 pub fn collapse_merged_id_gd_on_disk(
     out: &Path,
@@ -283,15 +262,15 @@ pub fn collapse_merged_id_gd_on_disk(
 
         let alias_whole = id_gd_dir.join(format!("{alias}.roar"));
         if alias_whole.exists() {
-            let alias_bmp = load_bitmap(&alias_whole)?;
+            let alias_bmp = crate::roar_io::read_roar(&alias_whole)?;
             let canonical_whole = id_gd_dir.join(format!("{canonical}.roar"));
             let mut canonical_bmp = if canonical_whole.exists() {
-                load_bitmap(&canonical_whole)?
+                crate::roar_io::read_roar(&canonical_whole)?
             } else {
                 RoaringBitmap::new()
             };
             canonical_bmp |= alias_bmp;
-            let bytes = write_bitmap(&canonical_whole, &canonical_bmp)?;
+            let bytes = crate::roar_io::write_roar(&canonical_whole, &canonical_bmp)?;
             sizes.insert(canonical, bytes);
             let _ = fs::remove_file(&alias_whole);
         }
@@ -302,15 +281,15 @@ pub fn collapse_merged_id_gd_on_disk(
             if !alias_path.exists() {
                 continue;
             }
-            let alias_bmp = load_bitmap(&alias_path)?;
+            let alias_bmp = crate::roar_io::read_roar(&alias_path)?;
             let canonical_path = id_gd_dir.join(format!("{canonical}_{}.roar", line.suffix()));
             let mut canonical_bmp = if canonical_path.exists() {
-                load_bitmap(&canonical_path)?
+                crate::roar_io::read_roar(&canonical_path)?
             } else {
                 RoaringBitmap::new()
             };
             canonical_bmp |= alias_bmp;
-            write_bitmap(&canonical_path, &canonical_bmp)?;
+            crate::roar_io::write_roar(&canonical_path, &canonical_bmp)?;
             let _ = fs::remove_file(&alias_path);
         }
 
@@ -417,7 +396,7 @@ pub fn write_idgd_catalog(
                 )
             });
         let bmp_path = id_gd_dir.join(format!("{id_gd}.roar"));
-        let bmp = load_bitmap(&bmp_path)?;
+        let bmp = crate::roar_io::read_roar(&bmp_path)?;
 
         let line_meta = |line: EffectLine| -> Result<Option<BitmapMeta>> {
             let file = format!("{id_gd}_{}.roar", line.suffix());
@@ -425,7 +404,7 @@ pub fn write_idgd_catalog(
             if !path.exists() {
                 return Ok(None);
             }
-            let bmp = load_bitmap(&path)?;
+            let bmp = crate::roar_io::read_roar(&path)?;
             if bmp.is_empty() {
                 return Ok(None);
             }

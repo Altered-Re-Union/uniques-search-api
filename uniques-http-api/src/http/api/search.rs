@@ -35,12 +35,13 @@ use crate::http::api::cards::parse::{
     parse_query_multimap, parse_refs, parse_sets, parse_sort, parse_sub_types, parse_u32,
     parse_usize, resolve_collection_filter, resolve_format_filter, QueryMultiMap,
 };
-use crate::http::api::effects::UnifiedEffectIndex;
 use crate::http::api::error::{bad_request, map_query_error, ApiResult};
-use crate::http::state::QuerySnapshot;
 use crate::http::ServerState;
 use crate::index::loader::{faction_sort_rank, normalize_name_for_search, set_release_rank};
-use crate::index::{build_bitmap, combine_effect_bitmaps, NonUniqueQueryIndex, UniquesIndex};
+use crate::index::{
+    build_bitmap, combine_effect_bitmaps, evaluate_cost_predicate, NonUniqueQueryIndex,
+    QuerySnapshot, UnifiedEffectIndex, UniquesIndex,
+};
 
 pub fn router(cards: &CardsSettings) -> Router<ServerState> {
     let route = Router::new()
@@ -1077,7 +1078,8 @@ pub(crate) fn parse_request(
         };
         snapshot
             .effects
-            .validate_filters(index.id_gd_aliases(), &ability_filters)?;
+            .validate_filters(index.id_gd_aliases(), &ability_filters)
+            .map_err(|e| bad_request(e.message()))?;
     }
 
     let factions = parse_factions_str(params)?;
@@ -1369,13 +1371,13 @@ fn parse_variations(params: &QueryMultiMap) -> ApiResult<Vec<VariationKind>> {
 fn parse_kind(params: &QueryMultiMap) -> ApiResult<KindFilter> {
     match get_first(params, "kind") {
         Some(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
-            "all" | "both" => Ok(KindFilter::All),
+            "all" | "both" | "unified" => Ok(KindFilter::All),
             "unique" | "uniques" => Ok(KindFilter::UniqueOnly),
             "nonunique" | "non-unique" | "non_unique" | "nonuniques" => {
                 Ok(KindFilter::NonUniqueOnly)
             }
             _ => Err(bad_request(format!(
-                "invalid 'kind': expected all|unique|nonunique, got '{raw}'"
+                "invalid 'kind': expected all|unified|unique|nonunique, got '{raw}'"
             ))),
         },
         _ => Ok(KindFilter::All),
@@ -1643,7 +1645,8 @@ fn build_nonunique_bitmap(
     ] {
         if let Some(predicate) = predicate {
             let buckets = nu.stats.get(field);
-            let bitmap = predicate.evaluate(|value| buckets.and_then(|b| b.get(&value)).cloned());
+            let bitmap =
+                evaluate_cost_predicate(predicate, |value| buckets.and_then(|b| b.get(&value)).cloned());
             intersect(&mut acc, bitmap);
         }
     }
@@ -1669,9 +1672,15 @@ fn build_unique_search_bitmap(
         return Ok(RoaringBitmap::new());
     };
     cards_req.sort = None;
+    // `/api/v2/cards` limits `q` to name/ref/collectorNumber; `/api/v2/search` evaluates `q` across
+    // name + effect text in the same locale via `bitmap_for_free_text`.
+    cards_req.q = None;
     let mut bitmap =
         build_bitmap(unique, format_index, collections, &cards_req).map_err(map_query_error)?;
     let total_bit_span = unique.catalog().total_bit_span;
+    if let Some(q) = &req.q {
+        bitmap &= unique.bitmap_for_free_text(q);
+    }
     if let Some(effect_text) = &req.effect_text {
         bitmap &= unique.bitmap_for_effect_text(effect_text);
     }

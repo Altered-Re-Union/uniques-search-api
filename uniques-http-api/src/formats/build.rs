@@ -7,22 +7,32 @@ use crate::index::UniquesIndex;
 
 use super::schema::{FormatDefinition, FormatMode, FormatsManifestEntry};
 
-/// Build format bitmaps for both catalogs; returns `(negated, unique_bitmap, nonunique_bitmap)`.
+pub struct BuiltFormatBitmaps {
+    pub negated: bool,
+    pub unique: RoaringBitmap,
+    pub nonunique: RoaringBitmap,
+}
+
+/// Build format bitmaps for both catalogs.
 pub fn build_format_bitmap(
     index: &UniquesIndex,
     nonunique: Option<&NonUniqueQueryIndex>,
     def: &FormatDefinition,
-) -> Result<(bool, RoaringBitmap, RoaringBitmap)> {
+) -> Result<BuiltFormatBitmaps> {
     let nu_catalog = nonunique.map(|nu| &nu.catalog);
     match def.mode().map_err(|e| anyhow!(e))? {
         FormatMode::Include => {
             let refs: Vec<&str> = def.included_refs.iter().map(String::as_str).collect();
-            let (unique_bmp, nonunique_bmp) =
+            let (unique, nonunique) =
                 build_bitmaps_from_mixed_ref_strs(index.catalog(), nu_catalog, &refs)?;
-            Ok((false, unique_bmp, nonunique_bmp))
+            Ok(BuiltFormatBitmaps {
+                negated: false,
+                unique,
+                nonunique,
+            })
         }
         FormatMode::Exclude => {
-            let mut unique_bmp = RoaringBitmap::new();
+            let mut unique = RoaringBitmap::new();
             let mut nonunique_bmp = RoaringBitmap::new();
             if !def.excluded_sets.is_empty() {
                 for code in &def.excluded_sets {
@@ -37,16 +47,20 @@ pub fn build_format_bitmap(
                         }
                     }
                 }
-                unique_bmp |= index.set_bitmaps().union_requested(&def.excluded_sets);
+                unique |= index.set_bitmaps().union_requested(&def.excluded_sets);
             }
             if !def.excluded_refs.is_empty() {
                 let refs: Vec<&str> = def.excluded_refs.iter().map(String::as_str).collect();
                 let (u_refs, nu_refs) =
                     build_bitmaps_from_mixed_ref_strs(index.catalog(), nu_catalog, &refs)?;
-                unique_bmp |= u_refs;
+                unique |= u_refs;
                 nonunique_bmp |= nu_refs;
             }
-            Ok((true, unique_bmp, nonunique_bmp))
+            Ok(BuiltFormatBitmaps {
+                negated: true,
+                unique,
+                nonunique: nonunique_bmp,
+            })
         }
     }
 }
@@ -56,7 +70,7 @@ pub fn load_single_format(
     nonunique: Option<&NonUniqueQueryIndex>,
     entry: &FormatsManifestEntry,
     file_path: &std::path::Path,
-) -> Result<(bool, RoaringBitmap, RoaringBitmap)> {
+) -> Result<BuiltFormatBitmaps> {
     let text = std::fs::read_to_string(file_path)
         .map_err(|e| anyhow!("read {}: {e}", file_path.display()))?;
     load_single_format_from_text(index, nonunique, entry, &text, &file_path.display().to_string())
@@ -70,7 +84,7 @@ pub fn load_single_format_from_text(
     entry: &FormatsManifestEntry,
     text: &str,
     label: &str,
-) -> Result<(bool, RoaringBitmap, RoaringBitmap)> {
+) -> Result<BuiltFormatBitmaps> {
     let def: FormatDefinition =
         serde_json::from_str(text).map_err(|e| anyhow!("parse {label}: {e}"))?;
     def.cross_check_manifest(entry).map_err(|e| anyhow!(e))?;
@@ -149,11 +163,11 @@ mod tests {
             included_refs: vec!["ALT_CORE_B_AX_01_U_1".into()],
             ..Default::default()
         };
-        let (negated, bmp, nu_bmp) = build_format_bitmap(&index, None, &def).unwrap();
-        assert!(!negated);
-        assert!(bmp.contains(0));
-        assert_eq!(bmp.len(), 1);
-        assert!(nu_bmp.is_empty());
+        let built = build_format_bitmap(&index, None, &def).unwrap();
+        assert!(!built.negated);
+        assert!(built.unique.contains(0));
+        assert_eq!(built.unique.len(), 1);
+        assert!(built.nonunique.is_empty());
     }
 
     #[test]
@@ -165,9 +179,9 @@ mod tests {
             excluded_sets: vec![SET_CORE.into()],
             ..Default::default()
         };
-        let (negated, bmp, nu_bmp) = build_format_bitmap(&index, None, &def).unwrap();
-        assert!(negated);
-        assert_eq!(bmp.len(), 5);
-        assert!(nu_bmp.is_empty());
+        let built = build_format_bitmap(&index, None, &def).unwrap();
+        assert!(built.negated);
+        assert_eq!(built.unique.len(), 5);
+        assert!(built.nonunique.is_empty());
     }
 }

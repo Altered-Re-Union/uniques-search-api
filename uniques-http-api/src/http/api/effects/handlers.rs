@@ -7,9 +7,10 @@ use crate::http::api::cards::parse::parse_query_multimap;
 use crate::http::api::error::{bad_request, ApiResult};
 use crate::http::api::search::{parse_request as parse_search_request, search_bitmaps};
 use crate::http::ServerState;
+use crate::index::unified_effects::{ReachableIdGdQuery, Region};
 
 use super::filtered::{other_two_buckets, parse_editing};
-use super::models::{EffectsFilteredResponse, Region};
+use super::models::EffectsFilteredResponse;
 
 pub async fn get_effects_v2(
     State(server): State<ServerState>,
@@ -90,15 +91,15 @@ pub async fn get_effects_filtered(
     }
     let (unique_base, nonunique_base) = search_bitmaps(&snapshot, &base_req)?;
 
-    let id_gds = snapshot.effects.reachable_id_gds(
-        snapshot.index.as_ref(),
-        &unique_base,
-        &nonunique_base,
+    let id_gds = snapshot.effects.reachable_id_gds(&ReachableIdGdQuery {
+        unique: snapshot.index.as_ref(),
+        unique_base: &unique_base,
+        nonunique_base: &nonunique_base,
         part,
         region,
-        &co1,
-        &co2,
-    );
+        co1: &co1,
+        co2: &co2,
+    });
 
     Ok(Json(EffectsFilteredResponse {
         editing: editing.to_string(),

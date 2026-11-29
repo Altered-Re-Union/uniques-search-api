@@ -1123,3 +1123,172 @@ async fn effects_endpoints_filter_reminders_strip_sentinels_and_validate_kind() 
         }
     }
 }
+
+#[tokio::test]
+async fn text_search_enforces_same_locale_multi_fragment_phrases_and_cards_q_boundary() {
+    use index_core::compact::{encode_record, CompactCardFields};
+    let (_tmp, state) = build_unified_test_server_patched(|idx_dir| {
+        // Populate cards.bin bit 0 with m1 = [1, 2, 3] so multi-fragment phrases can span [2, 3].
+        let mut bytes = fs::read(idx_dir.join("cards.bin")).unwrap();
+        let patched = encode_record(&CompactCardFields {
+            faction_code: 1,
+            main_cost: 2,
+            recall_cost: 2,
+            mountain_power: 1,
+            ocean_power: 1,
+            forest_power: 1,
+            main_effect: [[1, 2, 3], [0, 0, 0], [0, 0, 0]],
+            echo_effect: [0, 0, 0],
+        });
+        let bytes_len = patched.len();
+        bytes[..bytes_len].copy_from_slice(&patched);
+        fs::write(idx_dir.join("cards.bin"), bytes).unwrap();
+
+        let id_gd_dir = idx_dir.join("id_gd");
+        fs::create_dir_all(&id_gd_dir).unwrap();
+        let bmp = roaring::RoaringBitmap::from([0u32]);
+        let mut roar_buf = Vec::new();
+        bmp.serialize_into(&mut roar_buf).unwrap();
+        for id in [1u32, 2, 3] {
+            fs::write(id_gd_dir.join(format!("{id}.roar")), &roar_buf).unwrap();
+        }
+        let catalog_path = idx_dir.join("idgd_catalog.json");
+        let mut catalog: serde_json::Value =
+            serde_json::from_slice(&fs::read(&catalog_path).unwrap()).unwrap();
+        for entry in catalog["entries"].as_array_mut().unwrap() {
+            entry["bitmap_bytes"] = serde_json::json!(roar_buf.len());
+        }
+        fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+    });
+
+    // Cross-locale words (en_US "plants" + fr_FR keyword "apres") must NOT match the unique.
+    let (status, res) =
+        get_json(&state, "/api/v2/search?effectText=plants%20apres&rarity[]=UNIQUE").await;
+    assert_eq!(status, 200);
+    assert_eq!(res["iter"]["total"], 0);
+
+    // Quoted multi-fragment phrase spanning Condition (2: "... Plants:") + Output (3: "After You")
+    // matches in en_US.
+    let (status, res) = get_json(
+        &state,
+        "/api/v2/search?effectText=%22plants%20after%20you%22&rarity[]=UNIQUE",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(res["iter"]["total"], 1);
+    assert_eq!(res["cards"][0]["reference"], "ALT_TEST_B_AX_04_U_1");
+
+    // `/api/v2/search?q=...` supports words split across name ("Fixture") + effect ("plants") in
+    // the same locale, whereas `/api/v2/cards?q=plants` strictly matches name/ref/collectorNumber.
+    let (status, res) =
+        get_json(&state, "/api/v2/search?q=fixture%20plants&rarity[]=UNIQUE").await;
+    assert_eq!(status, 200);
+    assert_eq!(res["iter"]["total"], 1);
+
+    let (status, res) = get_json(&state, "/api/v2/cards?q=plants").await;
+    assert_eq!(status, 200);
+    assert_eq!(res["iter"]["total"], 0);
+
+    // `/api/v2/effects/filtered` accepts `kind=unified` alongside `all`.
+    let (status, _) = get_json(&state, "/api/v2/effects/filtered?editing=output:0&kind=unified").await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn pure_reminder_nonunique_id_gd_validates_symmetrically_with_unique() {
+    let root_dir = std::env::temp_dir().join(format!("unified_rem_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root_dir).unwrap();
+    let _guard = TempGuard(root_dir.clone());
+    let idx_dir = root_dir.join("unified_index");
+    copy_dir_recursive(Path::new(FIXTURE_INDEX), &idx_dir);
+
+    let csv_root = root_dir.join("cardsdata").join("data").join("csv");
+    let core_dir = csv_root.join("NonUnique").join("CORE");
+    let alize_dir = csv_root.join("NonUnique").join("ALIZE");
+    fs::create_dir_all(&core_dir).unwrap();
+    fs::create_dir_all(&alize_dir).unwrap();
+    fs::write(
+        alize_dir.join("NonUniquePrints.csv"),
+        "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n",
+    )
+    .unwrap();
+    fs::write(
+        alize_dir.join("PrintEffectFragments.csv"),
+        "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("Sets.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCORE,Beyond the Gates,Au-dela des Portes,,,\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("Artists.csv"), "Id,NickName\n7,Test Artist\n").unwrap();
+    fs::write(
+        csv_root.join("CardTypes.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCHARACTER,Character,Personnage,Personaje,Charakter,Personaggio\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardFamilies.csv"),
+        "Id,Reference,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n101,FAM_ALPHA,CHARACTER,Alpha,Alpha,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("Keywords.csv"),
+        "Reference,DisplayWeb_en_US,DisplayWeb_fr_FR,DisplayWeb_es_ES,DisplayWeb_de_DE,DisplayWeb_it_IT\nFLEETING,Fleeting,Fugace,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("EffectFragments.csv"),
+        "IdGd,Type,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n\
+500,TRIGGER,,,{R},{R},{R},{R},{R}\n\
+555,OUTPUT,,,(Pure reminder text.),(Texte de rappel.),(Texto.),(Text.),(Testo.)\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("Factions.csv"),
+        "Reference,Name_en_US\nAX,Axiom\n",
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("NonUniquePrints.csv"),
+        "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n\
+1,ALT_CORE_B_AX_01_C,101,CORE,AX,C,B,0,7,BTG-001-C,1,1,1,1,1,,,0,0,0\n",
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("PrintEffectFragments.csv"),
+        "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n1,555,1,500,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardFamilySubTypes.csv"),
+        "CardFamilyId,CardSubTypeReference\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardSubTypes.csv"),
+        "Reference,Name_en_US\n",
+    )
+    .unwrap();
+
+    let cardsdata = root_dir.join("cardsdata");
+    build_nonunique_index(&cardsdata, &["CORE".to_string(), "ALIZE".to_string()], &idx_dir).unwrap();
+    let mut settings = ServerState::for_test(load_index(Path::new(FIXTURE_INDEX)).unwrap())
+        .settings
+        .as_ref()
+        .clone();
+    settings.index.path = Some(idx_dir.to_string_lossy().into_owned());
+    let app_state = load_app_state(&settings).unwrap();
+    let server = ServerState::for_test(app_state);
+
+    let (status, body) = get_json(&server, "/api/v2/search?effect[0][o]=555").await;
+    assert_eq!(status, 200, "body: {body}");
+    let (status, listed) = get_json(&server, "/api/v2/effects").await;
+    assert_eq!(status, 200);
+    assert!(!listed["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["idGd"] == 555));
+}

@@ -14,9 +14,9 @@ use crate::index::UniquesIndex;
 
 use super::error::{QueryError, QueryResult};
 use crate::http::api::cards::models::{
-    CardAbilityElementV2, CardAbilityKind, CardAbilityV2, CardFaction, CardRarityV2, CardSetV2, CardSubTypeV2, CardTypeV2, CardV2, CardsRequest,
-    CardsSort, CostPredicate, CostRelation, EffectCombineMode, FamilyMatchV2, SortDir,
-    SortField,
+    CardAbilityElementV2, CardAbilityKind, CardAbilityV2, CardFaction, CardRarityV2, CardSetV2,
+    CardSubTypeV2, CardTypeV2, CardV2, CardsRequest, CardsSort, CompareOp, CostPredicate,
+    CostRelation, EffectCombineMode, FamilyMatchV2, SortDir, SortField,
 };
 
 pub(crate) fn build_bitmap(
@@ -227,10 +227,9 @@ fn collector_number_bitmap(state: &UniquesIndex, collector_numbers: &[String]) -
     out
 }
 
-/// `q`'s single OR'd group: name substring, effect text match, exact reference, exact collector number.
+/// `q`'s single OR'd group: name substring, exact reference, exact collector number.
 fn unified_search_bitmap(state: &UniquesIndex, q: &str) -> RoaringBitmap {
     let mut out = state.name_search_index().bitmap_for_contains(state.catalog(), q);
-    out |= state.bitmap_for_effect_text(q);
     out |= index_core::build_bitmap_from_ref_strs_lenient(state.catalog(), &[q]);
     for card_index in state.resolve_card_indices_by_collector_number(q) {
         out.insert(card_index);
@@ -242,6 +241,44 @@ fn all_cards_bitmap(state: &UniquesIndex) -> RoaringBitmap {
     state.present_cards().clone()
 }
 
+/// Evaluate a cost/power predicate against any 0..=15 bucket provider (unique and non-unique).
+pub(crate) fn evaluate_cost_predicate(
+    pred: &CostPredicate,
+    mut get_bucket: impl FnMut(u8) -> Option<RoaringBitmap>,
+) -> RoaringBitmap {
+    let mut out = RoaringBitmap::new();
+    match pred {
+        CostPredicate::Exact(v) => {
+            if let Some(bmp) = get_bucket(*v) {
+                out |= bmp;
+            }
+        }
+        CostPredicate::AnyOf(values) => {
+            for &v in values {
+                if let Some(bmp) = get_bucket(v) {
+                    out |= bmp;
+                }
+            }
+        }
+        CostPredicate::RangeBounds(bounds) => {
+            for candidate in 0u8..=15u8 {
+                let keep = bounds.iter().all(|(op, value)| match op {
+                    CompareOp::Gt => candidate > *value,
+                    CompareOp::Gte => candidate >= *value,
+                    CompareOp::Lt => candidate < *value,
+                    CompareOp::Lte => candidate <= *value,
+                });
+                if keep {
+                    if let Some(bmp) = get_bucket(candidate) {
+                        out |= bmp;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn bitmap_for_cost_predicate(
     state: &UniquesIndex,
     field: StatField,
@@ -251,7 +288,7 @@ fn bitmap_for_cost_predicate(
     let Some(buckets) = state.stats().get(&field) else {
         return Err(QueryError::invalid(format!("missing stats index for {label}")));
     };
-    Ok(pred.evaluate(|v| buckets.get(v as usize).cloned()))
+    Ok(evaluate_cost_predicate(pred, |v| buckets.get(v as usize).cloned()))
 }
 
 pub(crate) fn combine_effect_bitmaps(
@@ -348,20 +385,7 @@ fn bitmap_intersect_buckets_on_line(
 }
 
 fn bitmap_line_any_ids(state: &UniquesIndex, line: EffectLine, ids: &[u32]) -> RoaringBitmap {
-    let mut out = RoaringBitmap::new();
-    for &id in ids {
-        out |= bitmap_line(state, line, id);
-    }
-    out
-}
-
-fn bitmap_line(state: &UniquesIndex, line: EffectLine, id_gd: u32) -> RoaringBitmap {
-    let resolved = state.resolve_id_gd(id_gd);
-    state
-        .id_gd_per_line()
-        .get(&(resolved, line))
-        .cloned()
-        .unwrap_or_else(RoaringBitmap::new)
+    crate::index::unified_effects::union_unique_on_line(state, line, ids)
 }
 
 pub(crate) fn card_v2_from_index(
@@ -456,14 +480,6 @@ pub fn rarity_v2_from_code(code: &str) -> CardRarityV2 {
     }
 }
 
-pub fn unique_legal_formats(card_index: u32, formats: &FormatIndex) -> Option<Vec<String>> {
-    formats.unique_legal_formats(card_index)
-}
-
-pub fn nonunique_legal_formats(print_index: u32, formats: &FormatIndex) -> Option<Vec<String>> {
-    formats.nonunique_legal_formats(print_index)
-}
-
 /// Populate unified-search metadata (`rarity`, `cardType`, `isBanned`, `isErrated`, `isSuspended`,
 /// `legalFormats`) onto a `CardV2` built for a unique card.
 pub fn enrich_unique_card_v2(
@@ -491,7 +507,7 @@ pub fn enrich_unique_card_v2(
     card.is_banned = Some(index.banned().contains(card_index));
     card.is_errated = Some(index.errated().contains(card_index));
     card.is_suspended = Some(index.suspended().contains(card_index));
-    card.legal_formats = unique_legal_formats(card_index, formats);
+    card.legal_formats = formats.unique_legal_formats(card_index);
 }
 
 /// Assemble a full `CardV2` for a non-unique print in `NonUniqueQueryIndex`.
@@ -504,7 +520,7 @@ pub fn nonunique_card_v2(
     aliases: &index_core::idgd_collapse::IdGdAliasMap,
 ) -> Option<CardV2> {
     let reference = nu.reference_for(print_index)?.to_string();
-    let legal_formats = nonunique_legal_formats(print_index, formats);
+    let legal_formats = formats.nonunique_legal_formats(print_index);
     if let Some(meta) = nu.print_for(print_index) {
         let fam = families.get(&meta.card_family_id);
         let name = fam.map(|f| f.name.clone()).unwrap_or_default();
@@ -679,7 +695,9 @@ fn build_nonunique_abilities(
                 entry
                     .translations
                     .iter()
-                    .filter(|(_, v)| !index_core::effect_text::is_empty_sentinel(v))
+                    .filter(|(_, v)| {
+                        !v.trim().is_empty() && !index_core::effect_text::is_empty_sentinel(v)
+                    })
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             })
@@ -689,6 +707,12 @@ fn build_nonunique_abilities(
     let mut main_out = Vec::new();
     let mut echo_out = Vec::new();
     for l in lines {
+        let trigger = element(l.trigger);
+        let condition = element(l.condition);
+        let output = element(l.output);
+        if trigger.is_none() && condition.is_none() && output.is_none() {
+            continue;
+        }
         let ab = CardAbilityV2 {
             kind: if l.is_echo {
                 CardAbilityKind::Echo
@@ -696,9 +720,9 @@ fn build_nonunique_abilities(
                 CardAbilityKind::Main
             },
             line: l.line,
-            trigger: element(l.trigger),
-            condition: element(l.condition),
-            output: element(l.output),
+            trigger,
+            condition,
+            output,
         };
         if l.is_echo {
             echo_out.push(ab);

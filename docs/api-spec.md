@@ -253,7 +253,7 @@ idGd values collapsed at index build time are always reported as their canonical
 | Field       | Type                       | Description                                                                 |
 | ----------- | -------------------------- | --------------------------------------------------------------------------- |
 | `kind`      | `"main"` \| `"echo"`       | Main effect line or echo (support) line                                     |
-| `line`      | integer                    | 1-based line position within `kind` (main: M1..M3 slot of the index; echo: always `1`) |
+| `line`      | integer                    | 1-based line position within `kind` (main: M1..M3 on uniques, 1..N on non-uniques; echo: always `1`) |
 | `trigger`   | `{ idGd, text }` \| `null` | TRIGGER element, `null` when the line has none (e.g. static abilities)      |
 | `condition` | `{ idGd, text }` \| `null` | CONDITION element, `null` when the line has none                            |
 | `output`    | `{ idGd, text }` \| `null` | OUTPUT element, `null` when the line has none                               |
@@ -263,10 +263,10 @@ with no text are left out, and it is `{}` if the id is missing from the loaded i
 Order: main lines (by `line`), then the echo line. Empty main slots are skipped, so `line` can have
 gaps (an M2-only card yields a single `line: 2` entry).
 
-Populated for **uniques** on every endpoint that returns full cards (`GET`/`POST /api/v2/cards`,
-`GET`/`POST /api/v2/search`, `GET /api/v2/card/{reference}`). The key is **omitted** when the card
-has no effect ids, and for **all non-unique prints**: the non-unique index only stores rendered
-effect texts, not per-line idGd elements.
+Populated for both **unique and non-unique** prints on every endpoint that returns full cards
+(`GET`/`POST /api/v2/cards`, `GET`/`POST /api/v2/search`, `GET /api/v2/card/{reference}`) when
+structured `idGd` lines are present; the key is **omitted** when empty (or on legacy non-unique
+indexes built before `idGd` decomposition).
 
 ## `POST /api/v2/cards`
 
@@ -563,29 +563,30 @@ are added. Presence-only, ids-only. Typically responds in a few milliseconds.
 
 ### Parameters
 
-The client sends its **full current filter state** (`/api/v2/cards` or `/api/v2/search` filters:
-`effect[N][...]`, `support[...]`, `effectMode`, `faction`, `set`, `mainCost`/`recallCost`, `name`,
+The client sends its **full current filter state** (`/api/v2/search` or `/api/v2/cards` filters:
+`kind`, `effect[N][...]`, `support[...]`, `effectMode`, `faction`, `set`, `mainCost`/`recallCost`, `name`,
 `q`, `effectText`, `format`, `artist[]`, `rarity[]`, `product[]`, `cardType[]`, `subTypes[]`, etc.) —
 **including the group being edited** — plus one extra param:
-
 
 | Supported | Parameter | Type / Encoding | Example             | Meaning                                                                                                                                                                                                                                                 |
 | --------- | --------- | --------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Yes       | `editing` | `<part>:<slot>` | `editing=trigger:0` | The box being edited. `part` is `trigger`, `condition`, or `output`. `slot` is a main-effect slot index (`0`, `1`, ... matching the `effect[N]` indices) or the literal `support` for the echo/support slot. Examples: `condition:1`, `output:support`. |
+| Yes       | `kind`    | `all` \| `unified` \| `unique` \| `nonunique` | `kind=unique` | Branch scope (defaults to `all`, matching `/api/v2/effects` and `/api/v2/search`). |
 
 
 Semantics:
 
 - The trigger/condition/output of one group form a single ability that must co-occur on the **same
-line**. Candidates are returned only if they co-occur, on the same line, with the group's other
-two boxes (and satisfy all the other filters). Main slots search lines M1/M2/M3; `support` searches
-the echo line.
+  line**. Candidates are returned only if they co-occur, on the same line, with the group's other
+  two boxes (and satisfy all the other filters). Main slots search lines M1..M3 on uniques and
+  `1..=max_main_lines` on non-uniques; `support` searches the echo line.
 - The server **excludes the edited group** (identified by `editing`'s slot) from the search space,
-so the box's own current value never filters out the alternatives the user might pick instead.
+  so the box's own current value never filters out the alternatives the user might pick instead.
 - If `slot` refers to a group not present in the filters (a brand-new, empty group), there are no
-co-constraints and nothing to exclude — candidates are narrowed by the remaining filters only.
-- Guarantee: every returned id, when set in that box and posted to `/api/v2/cards`, yields >= 1 card
-(exact for the default `effectMode=and`; `or` across multiple groups is best-effort).
+  co-constraints and nothing to exclude — candidates are narrowed by the remaining filters only.
+- Guarantee: every returned id, when set in that box and posted to `/api/v2/search` (with the same
+  filters), yields >= 1 card (exact for the default `effectMode=and`; `or` across multiple groups is
+  best-effort). For unique-only `/api/v2/cards`, pass `kind=unique` or `rarity[]=UNIQUE`.
 
 ### Response
 

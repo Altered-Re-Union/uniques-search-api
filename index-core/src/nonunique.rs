@@ -922,18 +922,6 @@ fn parse_optional_u8(raw: &str) -> Option<u8> {
     }
 }
 
-fn substitute_keywords(
-    raw: &str,
-    locale: &str,
-    keywords: &BTreeMap<String, BTreeMap<String, String>>,
-) -> String {
-    expand_keyword_tokens(raw, locale, keywords)
-}
-
-fn extract_bracket_keywords(raw: &str, out: &mut BTreeSet<String>) {
-    crate::effect_text::extract_canonical_keywords(raw, out);
-}
-
 /// Shared CardsData CSV referentials loaded ONCE per non-unique index build (eliminates
 /// N+2 redundant reads of `CardFamilies`, `CardFamilySubTypes`, `Artists`, `Sets`, `Keywords`,
 /// `EffectFragments`, and `CardTypes` when indexing 20+ sets).
@@ -1224,9 +1212,9 @@ fn build_print_effects(
                     continue;
                 }
                 if locale == "en_US" {
-                    extract_bracket_keywords(raw_t, &mut kw_set);
+                    crate::effect_text::extract_canonical_keywords(raw_t, &mut kw_set);
                 }
-                let rendered = substitute_keywords(raw_t, locale, keywords_map);
+                let rendered = expand_keyword_tokens(raw_t, locale, keywords_map);
                 combined_parts.entry(locale).or_default().push(rendered.clone());
                 row_parts.push(rendered);
             }

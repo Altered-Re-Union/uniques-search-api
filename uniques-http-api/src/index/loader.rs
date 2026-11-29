@@ -18,9 +18,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::config::{ArtistsSettings, Settings};
 use crate::http::api::effects::{build_effects_list, serialize_effects_list};
-use crate::http::state::{AppState, QuerySnapshot};
+use crate::http::state::AppState;
 use crate::index::text_search::{search_key, SearchQuery};
-use crate::index::UniquesIndex;
+use crate::index::{QuerySnapshot, UniquesIndex};
 
 pub mod archive;
 pub mod disk;
@@ -147,15 +147,22 @@ fn load_status_flag(storage: &impl IndexStorage, relative_path: &str) -> Result<
     read_roar(storage, relative_path)
 }
 
-/// Locale names per catalog family row, as [`search_key`]s, built once at index load.
+/// Locale names per catalog family row, as [`search_key`]s keyed by locale, built once at load.
 #[derive(Debug, Clone)]
 pub struct NameSearchIndex {
-    by_family: Vec<Vec<String>>,
+    by_family: Vec<BTreeMap<String, String>>,
 }
 
 impl NameSearchIndex {
-    pub fn by_family(&self) -> &[Vec<String>] {
+    pub fn by_family(&self) -> &[BTreeMap<String, String>] {
         &self.by_family
+    }
+
+    pub fn locales(&self) -> BTreeSet<&str> {
+        self.by_family
+            .iter()
+            .flat_map(|m| m.keys().map(String::as_str))
+            .collect()
     }
 
     /// Families whose name, in at least one locale, contains every term of `query` (see
@@ -165,10 +172,27 @@ impl NameSearchIndex {
         let mut bmp = RoaringBitmap::new();
         for (family, names) in catalog.families.iter().zip(&self.by_family) {
             let matches = match &parsed {
-                Some(q) => names.iter().any(|name| q.matches(name)),
+                Some(q) => names.values().any(|name| q.matches(name)),
                 None => true,
             };
             if matches {
+                let end = family.start_bit.saturating_add(family.max_unique_id);
+                bmp.insert_range(family.start_bit..end);
+            }
+        }
+        bmp
+    }
+
+    /// Families whose name in `locale` contains the already-normalized `term`.
+    pub fn bitmap_for_locale_term(
+        &self,
+        catalog: &Catalog,
+        locale: &str,
+        term: &str,
+    ) -> RoaringBitmap {
+        let mut bmp = RoaringBitmap::new();
+        for (family, names) in catalog.families.iter().zip(&self.by_family) {
+            if names.get(locale).is_some_and(|name| name.contains(term)) {
                 let end = family.start_bit.saturating_add(family.max_unique_id);
                 bmp.insert_range(family.start_bit..end);
             }
@@ -582,8 +606,8 @@ pub fn build_name_search_index(catalog: &Catalog) -> NameSearchIndex {
         .map(|family| {
             family
                 .name
-                .values()
-                .map(|name| search_key(name))
+                .iter()
+                .map(|(locale, name)| (locale.clone(), search_key(name)))
                 .collect()
         })
         .collect();
@@ -847,7 +871,7 @@ pub fn load_uniques_index_from(storage: &impl IndexStorage) -> Result<UniquesInd
     );
 
     let id_gd_aliases = IdGdAliasMap::from_catalog(&idgd_catalog);
-    let effect_text_search_keys =
+    let (effect_keys_by_locale, effect_expanded_by_id_locale) =
         crate::index::uniques_index::build_effect_text_search_keys(&idgd_catalog, None);
 
     let effects_list = build_effects_list(&idgd_catalog);
@@ -903,7 +927,8 @@ pub fn load_uniques_index_from(storage: &impl IndexStorage) -> Result<UniquesInd
         collector_number_lookup_index,
         present_cards,
         effects_body,
-        effect_text_search_keys,
+        effect_keys_by_locale,
+        effect_expanded_by_id_locale,
         keyword_bitmaps,
         artist_credits: Default::default(),
     })

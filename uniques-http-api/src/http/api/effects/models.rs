@@ -36,30 +36,3 @@ pub struct EffectsFilteredResponse {
     /// idGds of the edited part that still yield an existing ability under the current filters.
     pub id_gds: Vec<u32>,
 }
-
-// --- Query parameters ---
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Part {
-    Trigger,
-    Condition,
-    Output,
-}
-
-impl Part {
-    pub(crate) fn element_type(self) -> &'static str {
-        match self {
-            Part::Trigger => "TRIGGER",
-            Part::Condition => "CONDITION",
-            Part::Output => "OUTPUT",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Region {
-    /// A main-effect slot (compacted `effect[N]` index). Searches lines M1/M2/M3.
-    Main(u32),
-    /// The support/echo slot. Searches line Ec.
-    Support,
-}

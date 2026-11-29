@@ -7,7 +7,7 @@ use crate::config::FormatsSettings;
 use crate::index::loader::NonUniqueQueryIndex;
 use crate::index::UniquesIndex;
 
-use super::build::{load_single_format, load_single_format_from_text};
+use super::build::{load_single_format, load_single_format_from_text, BuiltFormatBitmaps};
 use super::schema::{FormatsManifestEntry, MANIFEST_FILE};
 use super::source::{FormatsSource, HttpFormatsSource};
 
@@ -171,7 +171,7 @@ impl FormatIndex {
 struct LoadedEntryResult {
     id: String,
     version: u64,
-    outcome: Result<(bool, RoaringBitmap, RoaringBitmap), String>,
+    outcome: Result<BuiltFormatBitmaps, String>,
 }
 
 pub fn load_format_index(
@@ -361,15 +361,15 @@ fn merge_loaded_results(results: Vec<LoadedEntryResult>) -> FormatIndex {
         }
 
         match result.outcome {
-            Ok((negated, bitmap, nonunique_bitmap)) => {
+            Ok(built) => {
                 by_id.insert(
                     result.id.clone(),
                     LoadedFormat {
                         id: result.id,
                         status: FormatLoadStatus::Ready {
-                            negated,
-                            bitmap,
-                            nonunique_bitmap,
+                            negated: built.negated,
+                            bitmap: built.unique,
+                            nonunique_bitmap: built.nonunique,
                         },
                     },
                 );

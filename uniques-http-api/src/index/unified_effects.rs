@@ -18,16 +18,147 @@ use index_core::idgd_collapse::IdGdAliasMap;
 use roaring::RoaringBitmap;
 
 use crate::http::api::cards::models::{AbilityFilters, IdGdSelector};
-use crate::http::api::error::{bad_request, ApiResult};
+use crate::http::api::effects::list::{
+    build_unified_effects_list, is_pure_reminder_translations, serialize_effects_list,
+};
 use crate::index::loader::NonUniqueEffectLine;
 use crate::index::{NonUniqueQueryIndex, UniquesIndex};
 
-use super::filtered::{union_on_line, MAIN_LINES, SUPPORT_LINES};
-use super::list::{
-    build_unified_effects_list, is_pure_reminder_entry_translations,
-    is_pure_reminder_plain_translations, serialize_effects_list,
-};
-use super::models::{Part, Region};
+pub(crate) const MAIN_LINES: [EffectLine; 3] = [EffectLine::M1, EffectLine::M2, EffectLine::M3];
+pub(crate) const SUPPORT_LINES: [EffectLine; 1] = [EffectLine::Ec];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Part {
+    Trigger,
+    Condition,
+    Output,
+}
+
+impl Part {
+    pub(crate) fn element_type(self) -> &'static str {
+        match self {
+            Part::Trigger => "TRIGGER",
+            Part::Condition => "CONDITION",
+            Part::Output => "OUTPUT",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Region {
+    /// A main-effect slot (compacted `effect[N]` index). Searches lines M1/M2/M3.
+    Main(u32),
+    /// The support/echo slot. Searches line Ec.
+    Support,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdGdValidationError {
+    Unknown {
+        key: String,
+        id: u32,
+    },
+    WrongType {
+        key: String,
+        id: u32,
+        actual: String,
+        expected: &'static str,
+    },
+}
+
+impl IdGdValidationError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Unknown { key, id } => {
+                format!("{key} contains unknown idGd {id} (not present in idgd_catalog)")
+            }
+            Self::WrongType {
+                key,
+                id,
+                actual,
+                expected,
+            } => format!("{key} contains idGd {id} of type {actual}, expected {expected}"),
+        }
+    }
+}
+
+pub(crate) fn validate_ability_filters<'a>(
+    filters: &AbilityFilters,
+    aliases: &IdGdAliasMap,
+    lookup_type: impl Fn(u32) -> Option<&'a str>,
+) -> Result<(), IdGdValidationError> {
+    for slot in &filters.effects {
+        for (key_suffix, selector, ids) in [
+            ("[t]", IdGdSelector::T, &slot.t),
+            ("[c]", IdGdSelector::C, &slot.c),
+            ("[o]", IdGdSelector::O, &slot.o),
+        ] {
+            let key = format!("effect[{}]{key_suffix}", slot.index);
+            validate_bucket(&key, selector, ids, aliases, &lookup_type)?;
+        }
+    }
+    for (key, selector, ids) in [
+        ("support[t]", IdGdSelector::T, &filters.support_t),
+        ("support[c]", IdGdSelector::C, &filters.support_c),
+        ("support[o]", IdGdSelector::O, &filters.support_o),
+    ] {
+        validate_bucket(key, selector, ids, aliases, &lookup_type)?;
+    }
+    Ok(())
+}
+
+fn validate_bucket<'a>(
+    key: &str,
+    selector: IdGdSelector,
+    ids: &[u32],
+    aliases: &IdGdAliasMap,
+    lookup_type: &impl Fn(u32) -> Option<&'a str>,
+) -> Result<(), IdGdValidationError> {
+    let expected = selector.expected_type();
+    for &id in ids {
+        let resolved = aliases.resolve(id);
+        let Some(actual) = lookup_type(resolved) else {
+            return Err(IdGdValidationError::Unknown {
+                key: key.to_string(),
+                id,
+            });
+        };
+        if actual != expected {
+            return Err(IdGdValidationError::WrongType {
+                key: key.to_string(),
+                id,
+                actual: actual.to_string(),
+                expected,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn union_unique_on_line(
+    state: &UniquesIndex,
+    line: EffectLine,
+    ids: &[u32],
+) -> RoaringBitmap {
+    let mut out = RoaringBitmap::new();
+    for &id in ids {
+        let resolved = state.resolve_id_gd(id);
+        if let Some(bm) = state.id_gd_per_line().get(&(resolved, line)) {
+            out |= bm;
+        }
+    }
+    out
+}
+
+pub(crate) struct ReachableIdGdQuery<'a> {
+    pub(crate) unique: &'a UniquesIndex,
+    pub(crate) unique_base: &'a RoaringBitmap,
+    pub(crate) nonunique_base: &'a RoaringBitmap,
+    pub(crate) part: Part,
+    pub(crate) region: Region,
+    pub(crate) co1: &'a [u32],
+    pub(crate) co2: &'a [u32],
+}
 
 pub struct UnifiedEffectIndex {
     /// Canonical `idGd` -> `"TRIGGER" | "CONDITION" | "OUTPUT"`.
@@ -49,7 +180,7 @@ impl UnifiedEffectIndex {
         let mut unique_ids_by_type_set: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         for entry in &unique.idgd_catalog().entries {
             id_to_type.insert(entry.id_gd, entry.element_type.clone());
-            if !is_pure_reminder_entry_translations(&entry.translations) {
+            if !is_pure_reminder_translations(&entry.translations) {
                 unique_ids_by_type_set
                     .entry(entry.element_type.clone())
                     .or_default()
@@ -68,17 +199,16 @@ impl UnifiedEffectIndex {
         if let Some(nu) = nonunique {
             nu_max_main_lines = nu.max_main_lines;
             for entry in &nu.idgd_catalog {
-                if is_pure_reminder_plain_translations(&entry.translations) {
-                    continue;
-                }
                 let canon_id = unique.resolve_id_gd(entry.id_gd);
                 id_to_type
                     .entry(canon_id)
                     .or_insert_with(|| entry.element_type.clone());
-                nu_ids_by_type_set
-                    .entry(entry.element_type.clone())
-                    .or_default()
-                    .insert(canon_id);
+                if !is_pure_reminder_translations(&entry.translations) {
+                    nu_ids_by_type_set
+                        .entry(entry.element_type.clone())
+                        .or_default()
+                        .insert(canon_id);
+                }
             }
             for (&(raw_id, line), bmp) in &nu.id_gd_per_line {
                 let canon_id = unique.resolve_id_gd(raw_id);
@@ -104,9 +234,8 @@ impl UnifiedEffectIndex {
                         let types: Vec<String> = nu
                             .card_type
                             .iter()
-                            .filter_map(|(ct, ct_bmp)| {
-                                (!id_bmp.is_disjoint(ct_bmp)).then(|| ct.clone())
-                            })
+                            .filter(|(_, ct_bmp)| !id_bmp.is_disjoint(ct_bmp))
+                            .map(|(ct, _)| ct.clone())
                             .collect();
                         if !types.is_empty() {
                             nu_card_types.insert(raw_id, types);
@@ -151,49 +280,10 @@ impl UnifiedEffectIndex {
         &self,
         aliases: &IdGdAliasMap,
         filters: &AbilityFilters,
-    ) -> ApiResult<()> {
-        for slot in &filters.effects {
-            for (key_suffix, selector, ids) in [
-                ("[t]", IdGdSelector::T, &slot.t),
-                ("[c]", IdGdSelector::C, &slot.c),
-                ("[o]", IdGdSelector::O, &slot.o),
-            ] {
-                let key = format!("effect[{}]{key_suffix}", slot.index);
-                self.validate_bucket(&key, selector, ids, aliases)?;
-            }
-        }
-        for (key, selector, ids) in [
-            ("support[t]", IdGdSelector::T, &filters.support_t),
-            ("support[c]", IdGdSelector::C, &filters.support_c),
-            ("support[o]", IdGdSelector::O, &filters.support_o),
-        ] {
-            self.validate_bucket(key, selector, ids, aliases)?;
-        }
-        Ok(())
-    }
-
-    fn validate_bucket(
-        &self,
-        key: &str,
-        selector: IdGdSelector,
-        ids: &[u32],
-        aliases: &IdGdAliasMap,
-    ) -> ApiResult<()> {
-        let expected = selector.expected_type();
-        for &id in ids {
-            let resolved = aliases.resolve(id);
-            let Some(actual) = self.id_to_type.get(&resolved).map(String::as_str) else {
-                return Err(bad_request(format!(
-                    "{key} contains unknown idGd {id} (not present in idgd_catalog)"
-                )));
-            };
-            if actual != expected {
-                return Err(bad_request(format!(
-                    "{key} contains idGd {id} of type {actual}, expected {expected}"
-                )));
-            }
-        }
-        Ok(())
+    ) -> Result<(), IdGdValidationError> {
+        validate_ability_filters(filters, aliases, |id| {
+            self.id_to_type.get(&id).map(String::as_str)
+        })
     }
 
     /// Match one main-effect slot (`t`, `c`, `o`, `match_count`) across all non-unique main lines.
@@ -210,16 +300,17 @@ impl UnifiedEffectIndex {
         }
         let mut line_matches: Vec<RoaringBitmap> = Vec::new();
         for line in 1..=self.nu_max_main_lines {
-            if let Some(bmp) = self.nu_intersect_buckets_on_line(
-                aliases,
-                NonUniqueEffectLine::Main(line),
-                triggers,
-                conditions,
-                outputs,
-            ) {
-                if !bmp.is_empty() {
-                    line_matches.push(bmp);
-                }
+            if let Some(bmp) = self
+                .nu_intersect_buckets_on_line(
+                    aliases,
+                    NonUniqueEffectLine::Main(line),
+                    triggers,
+                    conditions,
+                    outputs,
+                )
+                .filter(|b| !b.is_empty())
+            {
+                line_matches.push(bmp);
             }
         }
         if match_count <= 1 {
@@ -259,110 +350,47 @@ impl UnifiedEffectIndex {
         )
     }
 
-    /// Compute canonical `idGd`s of `part` reachable in `region` given the already-filtered base
-    /// bitmaps and the edited slot's other two co-constraint buckets (`co1`, `co2`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn reachable_id_gds(
-        &self,
-        unique: &UniquesIndex,
-        unique_base: &RoaringBitmap,
-        nonunique_base: &RoaringBitmap,
-        part: Part,
-        region: Region,
-        co1: &[u32],
-        co2: &[u32],
-    ) -> Vec<u32> {
-        let element_type = part.element_type();
-        let aliases = unique.id_gd_aliases();
+    /// Compute canonical `idGd`s of `query.part` reachable in `query.region` given the already-
+    /// filtered base bitmaps and the edited slot's other two co-constraint buckets (`co1`, `co2`).
+    pub(crate) fn reachable_id_gds(&self, query: &ReachableIdGdQuery<'_>) -> Vec<u32> {
+        let element_type = query.part.element_type();
+        let aliases = query.unique.id_gd_aliases();
         let mut reachable: BTreeSet<u32> = BTreeSet::new();
 
-        // Unique branch
-        if !unique_base.is_empty() {
-            let lines: &[EffectLine] = match region {
+        if let Some(candidate_ids) = self.unique_ids_by_type.get(element_type) {
+            let lines: &[EffectLine] = match query.region {
                 Region::Main(_) => &MAIN_LINES,
                 Region::Support => &SUPPORT_LINES,
             };
-            let partials: Vec<(EffectLine, RoaringBitmap)> = lines
-                .iter()
-                .filter_map(|&line| {
-                    let mut pl = unique_base.clone();
-                    if !co1.is_empty() {
-                        pl &= union_on_line(unique, line, co1);
-                        if pl.is_empty() {
-                            return None;
-                        }
-                    }
-                    if !co2.is_empty() {
-                        pl &= union_on_line(unique, line, co2);
-                        if pl.is_empty() {
-                            return None;
-                        }
-                    }
-                    Some((line, pl))
-                })
-                .collect();
-
-            if !partials.is_empty() {
-                if let Some(candidate_ids) = self.unique_ids_by_type.get(element_type) {
-                    for &id in candidate_ids {
-                        for (line, pl) in &partials {
-                            if let Some(bm) = unique.id_gd_per_line().get(&(id, *line)) {
-                                if !pl.is_disjoint(bm) {
-                                    reachable.insert(id);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            collect_reachable_on_lines(
+                lines.iter().copied(),
+                query.unique_base,
+                query.co1,
+                query.co2,
+                candidate_ids,
+                &mut reachable,
+                |line, ids| union_unique_on_line(query.unique, line, ids),
+                |id, line| query.unique.id_gd_per_line().get(&(id, line)),
+            );
         }
 
-        // Non-unique branch (already canonicalized by idGd at bind time!)
-        if !nonunique_base.is_empty() {
-            let nu_lines: Vec<NonUniqueEffectLine> = match region {
+        if let Some(candidate_ids) = self.nu_ids_by_type.get(element_type) {
+            let nu_lines: Vec<NonUniqueEffectLine> = match query.region {
                 Region::Main(_) => (1..=self.nu_max_main_lines)
                     .map(NonUniqueEffectLine::Main)
                     .collect(),
                 Region::Support => vec![NonUniqueEffectLine::Echo],
             };
-            let partials: Vec<(NonUniqueEffectLine, RoaringBitmap)> = nu_lines
-                .into_iter()
-                .filter_map(|line| {
-                    let mut pl = nonunique_base.clone();
-                    if !co1.is_empty() {
-                        pl &= self.nu_union_on_line(aliases, line, co1);
-                        if pl.is_empty() {
-                            return None;
-                        }
-                    }
-                    if !co2.is_empty() {
-                        pl &= self.nu_union_on_line(aliases, line, co2);
-                        if pl.is_empty() {
-                            return None;
-                        }
-                    }
-                    Some((line, pl))
-                })
-                .collect();
-
-            if !partials.is_empty() {
-                if let Some(candidate_ids) = self.nu_ids_by_type.get(element_type) {
-                    for &canon_id in candidate_ids {
-                        if reachable.contains(&canon_id) {
-                            continue;
-                        }
-                        for (line, pl) in &partials {
-                            if let Some(bm) = self.nu_per_line.get(&(canon_id, *line)) {
-                                if !pl.is_disjoint(bm) {
-                                    reachable.insert(canon_id);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            collect_reachable_on_lines(
+                nu_lines,
+                query.nonunique_base,
+                query.co1,
+                query.co2,
+                candidate_ids,
+                &mut reachable,
+                |line, ids| self.nu_union_on_line(aliases, line, ids),
+                |canon_id, line| self.nu_per_line.get(&(canon_id, line)),
+            );
         }
 
         reachable.into_iter().collect()
@@ -408,5 +436,54 @@ impl UnifiedEffectIndex {
             bmp &= g;
         }
         Some(bmp)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_reachable_on_lines<'a, L: Copy>(
+    lines: impl IntoIterator<Item = L>,
+    base: &RoaringBitmap,
+    co1: &[u32],
+    co2: &[u32],
+    candidate_ids: &[u32],
+    reachable: &mut BTreeSet<u32>,
+    union_fn: impl Fn(L, &[u32]) -> RoaringBitmap,
+    line_bitmap_fn: impl Fn(u32, L) -> Option<&'a RoaringBitmap>,
+) {
+    if base.is_empty() {
+        return;
+    }
+    let partials: Vec<(L, RoaringBitmap)> = lines
+        .into_iter()
+        .filter_map(|line| {
+            let mut pl = base.clone();
+            if !co1.is_empty() {
+                pl &= union_fn(line, co1);
+                if pl.is_empty() {
+                    return None;
+                }
+            }
+            if !co2.is_empty() {
+                pl &= union_fn(line, co2);
+                if pl.is_empty() {
+                    return None;
+                }
+            }
+            Some((line, pl))
+        })
+        .collect();
+    if partials.is_empty() {
+        return;
+    }
+    for &id in candidate_ids {
+        if reachable.contains(&id) {
+            continue;
+        }
+        if partials
+            .iter()
+            .any(|(line, pl)| line_bitmap_fn(id, *line).is_some_and(|bm| !pl.is_disjoint(bm)))
+        {
+            reachable.insert(id);
+        }
     }
 }
