@@ -20,7 +20,7 @@
 
 ### Text search
 
-`name`, `q` and, on `/api/v2/search`, `effectText` (non-unique effect text) share the same rules:
+`name`, `q`, and `effectText` share the same rules across both unique and non-unique cards:
 
 - Text and query are normalized the same way: lowercased, accents removed, and every run of
   punctuation or spaces (including non-breaking spaces) turned into a single space. So
@@ -34,9 +34,9 @@
   next to each other.
 - Game symbols such as `{J}`, `{R}` or `{2}` are words of their own: `{J}` only matches the symbol,
   not any text containing the letter `j`.
-- On `/api/v2/search`, `q` on non-unique cards searches the name **and** the effect text: words may
-  be split between the two (`kelon piochez`), as long as they are in the same locale. On unique
-  cards, `q` searches the name only.
+- On `/api/v2/search`, `q` matches if **any** of: name + effect text words, exact `ref`, or exact
+  `collectorNumber` succeeds. Non-unique cards require every word in the same locale across
+  name and effect text.
 
 ### Format filters
 
@@ -87,7 +87,10 @@ Example exclude format:
 | `400` | Unknown format id, or `[formats]` not configured |
 | `500` | Known format id but that format failed to load at startup/reload (`format failed to load`) |
 
-Formats apply to `GET /api/v2/cards` and `GET /api/v2/effects/filtered` (same filter pipeline).
+Formats apply to `GET /api/v2/cards`, `GET`/`POST /api/v2/search`, `/api/v2/search/facets`,
+and `GET /api/v2/effects/filtered` across both branches (same filter pipeline). Include formats
+whose allowlist targets only Uniques (zero matching non-unique cards, such as `frontier`) keep
+non-unique prints available while restricting the unique branch.
 
 **Server config** (`config/default.toml` or env):
 
@@ -474,9 +477,12 @@ GET /api/v2/card/ALT_COREKS_B_AX_05_U_161
 
 ## GET `/api/v2/effects` Response
 
-This endpoint takes no parameters.
+Accepts optional `?kind=unified` (default — returns the unified unique + non-unique effect catalog)
+or `?kind=unique` (returns the unique-only catalog). Pure parenthetical rules-reminder fragments
+are omitted, and trailing standalone reminders are stripped from `output` labels.
 
-It returns a list of the Effect parts available for filtering.
+Each item in `triggers`, `conditions`, and `output` includes `idGd`, `text`, `isEcho`, `isMain`,
+`spellOnly`, `cardTypes`, and `duplicatedIdGd`.
 
 ```
 {
@@ -557,8 +563,9 @@ are added. Presence-only, ids-only. Typically responds in a few milliseconds.
 
 ### Parameters
 
-The client sends its **full current filter state** exactly as it would to `/api/v2/cards`
-(`effect[N][...]`, `support[...]`, `effectMode`, `faction`, `set`, `mainCost`/`recallCost`, `name`) —
+The client sends its **full current filter state** (`/api/v2/cards` or `/api/v2/search` filters:
+`effect[N][...]`, `support[...]`, `effectMode`, `faction`, `set`, `mainCost`/`recallCost`, `name`,
+`q`, `effectText`, `format`, `artist[]`, `rarity[]`, `product[]`, `cardType[]`, `subTypes[]`, etc.) —
 **including the group being edited** — plus one extra param:
 
 

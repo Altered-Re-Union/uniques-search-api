@@ -14,26 +14,30 @@ use super::models::{EffectsFilteredResponse, Region};
 pub async fn get_effects_v2(
     State(server): State<ServerState>,
     RawQuery(query): RawQuery,
-) -> Response {
+) -> ApiResult<Response> {
+    let params = parse_query_multimap(query.as_deref())?;
+    let mut unique_only = false;
+    if let Some(kinds) = params.get("kind") {
+        for raw in kinds {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "unique" | "uniques" => unique_only = true,
+                "all" | "unified" | "" => unique_only = false,
+                other => return Err(bad_request(format!("unknown kind '{other}'"))),
+            }
+        }
+    }
     let snapshot = server.app.snapshot();
-    let unique_only = query.as_deref().is_some_and(|q| {
-        q.split('&').any(|pair| {
-            let mut kv = pair.splitn(2, '=');
-            kv.next() == Some("kind")
-                && kv.next().is_some_and(|v| v.eq_ignore_ascii_case("unique"))
-        })
-    });
     let body = if unique_only {
         snapshot.index.effects_body().as_ref().clone()
     } else {
         snapshot.effects.effects_body().as_ref().clone()
     };
-    (
+    Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
         body,
     )
-        .into_response()
+        .into_response())
 }
 
 pub async fn get_effects_filtered(

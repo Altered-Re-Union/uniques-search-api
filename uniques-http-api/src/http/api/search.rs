@@ -1263,7 +1263,7 @@ fn parse_all_sets(params: &QueryMultiMap) -> ApiResult<Vec<String>> {
     let mut out = parse_sets(params)?;
     for s in collect_multi_values(params, &["cardSet[]", "cardSet", "edition[]", "edition"]) {
         let upper = s.trim().to_ascii_uppercase();
-        if !upper.is_empty() && !out.contains(&upper) {
+        if !upper.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(&upper)) {
             out.push(upper);
         }
     }

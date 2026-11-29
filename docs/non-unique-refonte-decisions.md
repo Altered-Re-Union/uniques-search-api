@@ -27,9 +27,9 @@ shaped the way they are.
 | --- | --- | --- |
 | 0 | CardsData → `cli-indexer` ingestion foundations (CSV reader, canonical family, effect slot resolution) | **done for unique prints** — [`cli-indexer/plans/15-cardsdata-csv-ingestion.md`](../cli-indexer/plans/15-cardsdata-csv-ingestion.md), [`index-core/src/cardsdata.rs`](../index-core/src/cardsdata.rs), wired as `cli-indexer build --source cardsdata`; all 7 CardsData unique sets build cleanly end-to-end (see D9) |
 | 1 | Standalone non-unique index (base filters, no effect search yet) | **first slice done** — [`cli-indexer/plans/16-nonunique-index.md`](../cli-indexer/plans/16-nonunique-index.md), [`index-core/src/nonunique.rs`](../index-core/src/nonunique.rs), `cli-indexer build-nonunique`; all 20 CardsData non-unique sets build cleanly (see D11). Family metadata and effect search still deferred; `PERMANENT`/`RESERVE` stats are out of scope permanently (D12), not a TODO |
-| 2 | Merge unique + non-unique search, concatenated non-unique-first | **done except Lot 4** — [`uniques-http-api/plans/19-merged-search.md`](../uniques-http-api/plans/19-merged-search.md)/[`21`](../uniques-http-api/plans/21-search-page-pagination.md), `GET /api/v2/search` (see D13, D15, D16, D18, D20): faction/rarity/product/serialized/edition/type/subtype/family/banned/errated/suspended + 5 cost/power predicates, cross-index `page`, `format` (unique-branch only), `collection` (both branches, D20), full `CardV2` parity for the unique side. Only effect filters (Lot 4) remain |
-| 3 | Page-number pagination via bitmap `rank`/`select`, incl. `withFamilies` | **done for `/api/v2/cards`** — [`uniques-http-api/plans/20-page-pagination.md`](../uniques-http-api/plans/20-page-pagination.md), validated end-to-end (see D14). `/api/v2/search` (Lot 2) doesn't have `page` yet — cross-index paging needs its own follow-up |
-| 4 | Multi-occurrence effect search generalized to non-unique (gated on CardsData's decomposition work) | **interim shipped** — [`uniques-http-api/plans/24-interim-effect-search.md`](../uniques-http-api/plans/24-interim-effect-search.md) (D19): `effectText` (non-unique, text) + `effect[N]`/`matchCount` (unique, ids) on `/api/v2/search`. The real fix (non-unique on shared ids) is still gated on CardsData's decomposition work |
+| 2 | Merge unique + non-unique search, concatenated non-unique-first | **done** — [`uniques-http-api/plans/19-merged-search.md`](../uniques-http-api/plans/19-merged-search.md)/[`21`](../uniques-http-api/plans/21-search-page-pagination.md), `GET/POST /api/v2/search` (see D13, D15, D16, D18, D20, D21): faction/rarity/product/serialized/edition/type/subtype/family/banned/errated/suspended + 5 cost/power predicates, cross-index `page`, dual-branch `format` (unique-only Include semantics for `frontier`, D21), `collection` (both branches, D20), unified `q` / `effectText` / `effect[N]` / `support` filters (D21), full `CardV2` parity across both branches |
+| 3 | Page-number pagination via bitmap `rank`/`select`, incl. `withFamilies` | **done** — `/api/v2/cards` ([`uniques-http-api/plans/20-page-pagination.md`](../uniques-http-api/plans/20-page-pagination.md), D14) and cross-index `/api/v2/search` ([`uniques-http-api/plans/21-search-page-pagination.md`](../uniques-http-api/plans/21-search-page-pagination.md)) |
+| 4 | Multi-occurrence effect search generalized to non-unique | **done** — `CardsData` full decomposition + D21 unified positive-`idGd` indexing, `/api/v2/effects`, `/api/v2/effects/filtered`, and `/api/v2/search` structured `effect[N]` / `support` / `effectText` |
 | 5 | Family as a first-class API concept across both rarities | **done** — [`cli-indexer/plans/23-family-catalog.md`](../cli-indexer/plans/23-family-catalog.md), `GET /api/v2/family/{id}` plus a `family=` filter on `/api/v2/search` (see D17, D18). Non-unique multi-set builds now exist (D18), so the family catalog can span more than one set too |
 
 ## Decisions
@@ -492,7 +492,9 @@ Following CardsData's full non-unique effect decomposition (zero negative `IdGd`
 
 - ~~**Q1**: Is `TriggerId` guaranteed non-null on every `PrintEffectFragments` row?~~ Answered by D9:
   yes in practice, across all 7 unique sets — no unresolved slot observed in a full build of each.
-- **Q2**: Timeline/scope of CardsData's non-unique effect decomposition + cross-card dedup — gates
-  when D6's text-search interim can be retired for non-uniques (Lot 4).
+- ~~**Q2**: Timeline/scope of CardsData's non-unique effect decomposition + cross-card dedup — gates
+  when D6's text-search interim can be retired for non-uniques (Lot 4).~~ Answered by D21:
+  CardsData decomposed all non-unique fragments into canonical positive `IdGd`s and `uniques-search-api`
+  indexes both branches under `UnifiedEffectIndex`.
 - **Q3**: Confirm `cli-indexer` fetches CardsData via a pinned git clone (tag/commit), the same way it
   clones Equinox repos today, rather than some other artifact mechanism.

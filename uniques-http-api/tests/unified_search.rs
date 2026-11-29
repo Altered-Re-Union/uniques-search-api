@@ -334,7 +334,7 @@ async fn unified_search_filters_and_sorts_accurately() {
 }
 
 #[tokio::test]
-async fn post_search_matches_get_and_effect_filter_excludes_nonuniques() {
+async fn post_search_matches_get_response() {
     let (_tmp, state) = build_unified_test_server();
 
     let (_, get_res) = get_json(&state, "/api/v2/search?rarity[]=COMMON&sort=mainCost:desc").await;
@@ -1081,4 +1081,45 @@ async fn nonunique_display_set_code_and_lowercase_set_match_via_set_bitmaps() {
     assert_eq!(status, 200);
     assert_eq!(refs_of(&res_btg), refs_of(&res_core));
     assert!(!refs_of(&res_btg).is_empty());
+}
+
+#[tokio::test]
+async fn effects_endpoints_filter_reminders_strip_sentinels_and_validate_kind() {
+    let (_tmp, state) = build_unified_test_server();
+
+    let (status, uniq_only) = get_json(&state, "/api/v2/effects?kind=uniques").await;
+    assert_eq!(status, 200);
+    assert!(uniq_only["output"].is_array());
+
+    let (status, _bad) = get_json(&state, "/api/v2/effects?kind=bogus").await;
+    assert_eq!(status, 400);
+
+    // Every idGd returned by /api/v2/effects/filtered must also be present in /api/v2/effects
+    // (pure reminders excluded from both).
+    let (status, unified_list) = get_json(&state, "/api/v2/effects").await;
+    assert_eq!(status, 200);
+    let listed_outputs: std::collections::BTreeSet<u64> = unified_list["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["idGd"].as_u64())
+        .collect();
+    let (status, filtered) = get_json(&state, "/api/v2/effects/filtered?editing=output:0").await;
+    assert_eq!(status, 200);
+    for id in filtered["idGds"].as_array().unwrap() {
+        assert!(listed_outputs.contains(&id.as_u64().unwrap()));
+    }
+
+    // Absent sentinel "[]" on non-unique cards must emit empty text map rather than `"[]"`.
+    let (status, card) = get_json(&state, "/api/v2/card/ALT_CORE_B_AX_02_C").await;
+    assert_eq!(status, 200);
+    for ab in card["abilities"].as_array().unwrap() {
+        if let Some(cond) = ab.get("condition").and_then(|c| c.as_object()) {
+            if let Some(text) = cond.get("text").and_then(|t| t.as_object()) {
+                for (_, val) in text {
+                    assert_ne!(val.as_str(), Some("[]"));
+                }
+            }
+        }
+    }
 }

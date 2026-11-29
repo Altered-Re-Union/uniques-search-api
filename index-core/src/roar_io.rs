@@ -21,10 +21,37 @@ pub fn write_roar(path: &Path, bitmap: &RoaringBitmap) -> Result<u64> {
     Ok(len)
 }
 
-/// Write a RoaringBitmap only if non-empty; returns `Ok(None)` without creating a file when empty.
+/// Write a RoaringBitmap only if non-empty (removing any stale file at `path` if empty);
+/// returns `Ok(None)` when empty.
 pub fn write_roar_if_nonempty(path: &Path, bitmap: &RoaringBitmap) -> Result<Option<u64>> {
     if bitmap.is_empty() {
+        if path.exists() {
+            fs::remove_file(path).with_context(|| format!("remove stale {}", path.display()))?;
+        }
         return Ok(None);
     }
     Ok(Some(write_roar(path, bitmap)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_roar_if_nonempty_removes_stale_file_when_empty() {
+        let dir = std::env::temp_dir().join(format!("roar_io_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stale.roar");
+
+        let mut bmp = RoaringBitmap::new();
+        bmp.insert(7);
+        assert!(write_roar_if_nonempty(&path, &bmp).unwrap().is_some());
+        assert!(path.exists());
+
+        let empty = RoaringBitmap::new();
+        assert_eq!(write_roar_if_nonempty(&path, &empty).unwrap(), None);
+        assert!(!path.exists(), "stale .roar must be deleted when bitmap becomes empty");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

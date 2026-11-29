@@ -23,12 +23,17 @@ use crate::index::loader::NonUniqueEffectLine;
 use crate::index::{NonUniqueQueryIndex, UniquesIndex};
 
 use super::filtered::{union_on_line, MAIN_LINES, SUPPORT_LINES};
-use super::list::{build_unified_effects_list, serialize_effects_list};
+use super::list::{
+    build_unified_effects_list, is_pure_reminder_entry_translations,
+    is_pure_reminder_plain_translations, serialize_effects_list,
+};
 use super::models::{Part, Region};
 
 pub struct UnifiedEffectIndex {
     /// Canonical `idGd` -> `"TRIGGER" | "CONDITION" | "OUTPUT"`.
     id_to_type: BTreeMap<u32, String>,
+    /// Unique `idGd`s eligible for `/api/v2/effects/filtered`, excluding pure-reminder entries.
+    unique_ids_by_type: BTreeMap<String, Vec<u32>>,
     /// Non-unique per-line bitmaps keyed by *canonical* `idGd` (aliases merged at bind time).
     nu_per_line: BTreeMap<(u32, NonUniqueEffectLine), RoaringBitmap>,
     /// Distinct canonical `idGd`s present in the non-unique branch, grouped by element_type.
@@ -41,9 +46,20 @@ pub struct UnifiedEffectIndex {
 impl UnifiedEffectIndex {
     pub fn build(unique: &UniquesIndex, nonunique: Option<&NonUniqueQueryIndex>) -> Self {
         let mut id_to_type: BTreeMap<u32, String> = BTreeMap::new();
+        let mut unique_ids_by_type_set: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         for entry in &unique.idgd_catalog().entries {
             id_to_type.insert(entry.id_gd, entry.element_type.clone());
+            if !is_pure_reminder_entry_translations(&entry.translations) {
+                unique_ids_by_type_set
+                    .entry(entry.element_type.clone())
+                    .or_default()
+                    .insert(entry.id_gd);
+            }
         }
+        let unique_ids_by_type = unique_ids_by_type_set
+            .into_iter()
+            .map(|(k, s)| (k, s.into_iter().collect()))
+            .collect();
 
         let mut nu_per_line: BTreeMap<(u32, NonUniqueEffectLine), RoaringBitmap> = BTreeMap::new();
         let mut nu_ids_by_type_set: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
@@ -52,6 +68,9 @@ impl UnifiedEffectIndex {
         if let Some(nu) = nonunique {
             nu_max_main_lines = nu.max_main_lines;
             for entry in &nu.idgd_catalog {
+                if is_pure_reminder_plain_translations(&entry.translations) {
+                    continue;
+                }
                 let canon_id = unique.resolve_id_gd(entry.id_gd);
                 id_to_type
                     .entry(canon_id)
@@ -114,6 +133,7 @@ impl UnifiedEffectIndex {
 
         Self {
             id_to_type,
+            unique_ids_by_type,
             nu_per_line,
             nu_ids_by_type,
             nu_max_main_lines,
@@ -283,16 +303,14 @@ impl UnifiedEffectIndex {
                 .collect();
 
             if !partials.is_empty() {
-                for entry in &unique.idgd_catalog().entries {
-                    if entry.element_type != element_type {
-                        continue;
-                    }
-                    let id = entry.id_gd;
-                    for (line, pl) in &partials {
-                        if let Some(bm) = unique.id_gd_per_line().get(&(id, *line)) {
-                            if !pl.is_disjoint(bm) {
-                                reachable.insert(id);
-                                break;
+                if let Some(candidate_ids) = self.unique_ids_by_type.get(element_type) {
+                    for &id in candidate_ids {
+                        for (line, pl) in &partials {
+                            if let Some(bm) = unique.id_gd_per_line().get(&(id, *line)) {
+                                if !pl.is_disjoint(bm) {
+                                    reachable.insert(id);
+                                    break;
+                                }
                             }
                         }
                     }

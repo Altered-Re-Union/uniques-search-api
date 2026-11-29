@@ -675,7 +675,14 @@ fn build_nonunique_abilities(
             .get(&raw_id)
             .or_else(|| nu.idgd_by_id.get(&id_gd))
             .and_then(|&idx| nu.idgd_catalog.get(idx))
-            .map(|entry| entry.translations.clone())
+            .map(|entry| {
+                entry
+                    .translations
+                    .iter()
+                    .filter(|(_, v)| !index_core::effect_text::is_empty_sentinel(v))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         Some(CardAbilityElementV2 { id_gd, text })
     };

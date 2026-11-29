@@ -189,9 +189,9 @@ impl QuerySnapshot {
             .map_err(map_query_error)
     }
 
-    /// Build a paginated view of one family in O(family_spans + limit) time: counts matching
-    /// unique prints via `range_cardinality` and formats only the `<= limit` references on the
-    /// requested page.
+    /// Build a paginated view of one family: counts matching unique prints in O(family_spans) via
+    /// `range_cardinality` and materializes only the `<= limit` requested references without
+    /// cloning all prints across the family.
     pub(crate) fn family_page(&self, family_id: i64, page: u32, limit: usize) -> Option<FamilyPage> {
         let catalog_entry = self.families.get(&family_id);
         let default_set = &self.index.catalog().set;

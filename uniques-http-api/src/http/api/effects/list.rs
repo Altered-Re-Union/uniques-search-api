@@ -45,11 +45,7 @@ pub fn build_unified_effects_list(
     if let Some(nu_entries) = nonunique_entries {
         let aliases = index_core::idgd_collapse::IdGdAliasMap::from_catalog(unique_catalog);
         for entry in nu_entries {
-            if entry
-                .translations
-                .get("en_US")
-                .is_some_and(|s| is_pure_reminder_text(s))
-            {
+            if is_pure_reminder_plain_translations(&entry.translations) {
                 continue;
             }
             let canon_id = aliases.resolve(entry.id_gd);
@@ -122,10 +118,16 @@ pub fn serialize_effects_list(response: &EffectsListResponse) -> anyhow::Result<
     Ok(Bytes::from(bytes))
 }
 
-fn is_pure_reminder_entry_translations(translations: &BTreeMap<String, LocaleText>) -> bool {
+pub(super) fn is_pure_reminder_entry_translations(translations: &BTreeMap<String, LocaleText>) -> bool {
     translations
         .get("en_US")
         .is_some_and(|t| is_pure_reminder_text(&t.text))
+}
+
+pub(super) fn is_pure_reminder_plain_translations(translations: &BTreeMap<String, String>) -> bool {
+    translations
+        .get("en_US")
+        .is_some_and(|s| is_pure_reminder_text(s))
 }
 
 fn clean_plain_translations(

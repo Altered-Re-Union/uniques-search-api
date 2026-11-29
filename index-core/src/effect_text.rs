@@ -131,37 +131,64 @@ pub fn is_empty_sentinel(text: &str) -> bool {
     text.trim() == "[]"
 }
 
-/// Returns true when the entire text is a standalone parenthetical rules reminder (e.g.
-/// `"(If I leave the Expedition zone, remove me from the game.)"`).
-pub fn is_pure_reminder_text(text: &str) -> bool {
-    let t = text.trim();
-    let t = t.strip_suffix('.').unwrap_or(t).trim_end();
-    if !(t.starts_with('(') && t.ends_with(')')) || t.len() < 3 {
-        return false;
+fn strip_invisible_break_suffix(text: &str) -> &str {
+    let mut t = text.trim();
+    loop {
+        let next = if let Some(s) = t.strip_suffix("$[BB]") {
+            s.trim_end()
+        } else if let Some(s) = t.strip_suffix("[BB]") {
+            s.trim_end()
+        } else {
+            break;
+        };
+        t = next;
     }
-    let mut depth: i32 = 0;
-    for (idx, ch) in t.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return idx + ch.len_utf8() == t.len();
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    t
 }
 
-/// Strip a trailing standalone rules-reminder sentence `(...)` from an output label for
+/// Returns true when the entire text is one or more standalone parenthetical rules reminders
+/// (e.g. `"(If I leave the Expedition zone, remove me from the game.)"` or `"(R1.) (R2.)"`).
+pub fn is_pure_reminder_text(text: &str) -> bool {
+    let t = strip_invisible_break_suffix(text);
+    let mut t = t.strip_suffix('.').unwrap_or(t).trim_end();
+    if !t.starts_with('(') || !t.ends_with(')') || t.len() < 3 {
+        return false;
+    }
+    while !t.is_empty() {
+        if !t.starts_with('(') {
+            return false;
+        }
+        let mut depth: i32 = 0;
+        let mut closed_at = None;
+        for (idx, ch) in t.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed_at = Some(idx + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = closed_at else {
+            return false;
+        };
+        t = t[end..].trim_start();
+    }
+    true
+}
+
+/// Strip trailing standalone rules-reminder sentence(s) `(...)` from an output label for
 /// `/api/v2/effects`, while keeping integrated qualifiers like `(as an exhausted Mana Orb).` or
 /// `({T}).` intact and never emptying a string.
 pub fn strip_trailing_reminder(text: &str) -> &str {
-    let mut current = text.trim();
+    let mut current = strip_invisible_break_suffix(text);
     loop {
-        let trimmed = current.strip_suffix('.').unwrap_or(current).trim_end();
+        let trimmed = strip_invisible_break_suffix(current);
+        let trimmed = trimmed.strip_suffix('.').unwrap_or(trimmed).trim_end();
         if !trimmed.ends_with(')') {
             break;
         }
@@ -189,7 +216,7 @@ pub fn strip_trailing_reminder(text: &str) -> &str {
         }
         let inside = trimmed[open + 1..trimmed.len() - 1].trim();
         let preceded_by_sentence_end =
-            before.ends_with('.') || before.ends_with('!') || before.ends_with('?');
+            before.ends_with('.') || before.ends_with('!') || before.ends_with('?') || before.ends_with(')');
         let inside_ends_sentence = inside.ends_with('.')
             || inside.ends_with('!')
             || inside.ends_with('?')
@@ -197,7 +224,9 @@ pub fn strip_trailing_reminder(text: &str) -> &str {
             || inside.ends_with(".»")
             || inside.ends_with(". »")
             || inside.ends_with(".”");
-        if preceded_by_sentence_end || inside_ends_sentence {
+        let is_reminder =
+            inside_ends_sentence || (!before.ends_with(')') && preceded_by_sentence_end);
+        if is_reminder {
             current = before;
         } else {
             break;
@@ -272,6 +301,12 @@ mod tests {
                 "Put target Permanent in its owner's Mana zone (as an exhausted Mana Orb)."
             ),
             "Put target Permanent in its owner's Mana zone (as an exhausted Mana Orb)."
+        );
+        assert!(is_pure_reminder_text("(Reminder text.)$[BB]"));
+        assert!(is_pure_reminder_text("(Reminder 1.) (Reminder 2.)"));
+        assert_eq!(
+            strip_trailing_reminder("Draw a card. (Reminder 1.) (Reminder 2.)$[BB]"),
+            "Draw a card."
         );
     }
 }

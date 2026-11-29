@@ -2,10 +2,10 @@
 //!
 //! First slice per [`cli-indexer/plans/16-nonunique-index.md`]: faction, rarity, product,
 //! serialization, and the 5 stats shared with uniques. Extended (see
-//! `docs/non-unique-refonte-decisions.md`) with set/edition, card type, subtypes, and
-//! banned/errated/suspended status — all resolved via a `CardFamilyId` join against
-//! `CardFamilies.csv`/`CardFamilySubTypes.csv`. Still no effect search, no `PERMANENT`/`RESERVE`
-//! stats — see the plan for what's deferred and why.
+//! `docs/non-unique-refonte-decisions.md`) with set/edition, card type, subtypes, families,
+//! keywords, structured effect bitmaps (`id_gd`), and banned/errated/suspended status — resolved
+//! via `CardFamilyId` and `EffectFragments` joins against CardsData CSVs. `PERMANENT` / `RESERVE`
+//! stats remain out of scope (D12).
 //!
 //! Unlike uniques, a non-unique print isn't a numbered instance within a family span — each row is
 //! its own print, addressed by its position (`print_index`) in a flat, sorted list. So this module
@@ -28,7 +28,6 @@ const VALUE_BUCKETS: usize = 16;
 const LOCALES: [&str; 5] = ["en_US", "fr_FR", "es_ES", "de_DE", "it_IT"];
 const IDGD_TRIGGER_ABSENT: u32 = 23;
 const IDGD_CONDITION_ABSENT: u32 = 191;
-const FIRST_SYNTHETIC_NONUNIQUE_IDGD: u32 = 1000;
 
 pub use crate::effect_text::{
     canonical_keyword, expand_keyword_tokens, is_empty_sentinel, is_pure_reminder_text,
@@ -482,7 +481,7 @@ impl NonUniqueIndex {
         fs::create_dir_all(&nonunique_root)?;
 
         let factions_dir = nonunique_root.join("factions");
-        fs::create_dir_all(&factions_dir)?;
+        clear_roar_files(&factions_dir)?;
         for (reference, bitmap) in &self.faction {
             write_roar_if_nonempty(&factions_dir.join(format!("{reference}.roar")), bitmap)?;
         }
@@ -522,7 +521,7 @@ impl NonUniqueIndex {
         fs::create_dir_all(&stats_root)?;
         for (name, buckets) in &self.stats {
             let field_dir = stats_root.join(name);
-            fs::create_dir_all(&field_dir)?;
+            clear_roar_files(&field_dir)?;
             for (value, bitmap) in buckets.iter().enumerate() {
                 write_roar_if_nonempty(&field_dir.join(format!("{value:02}.roar")), bitmap)?;
             }
@@ -564,12 +563,12 @@ impl NonUniqueIndex {
             let mut translations = BTreeMap::new();
             for locale in LOCALES {
                 let raw = fragment_text_for_locale(frag, locale);
-                let text = if id_gd >= FIRST_SYNTHETIC_NONUNIQUE_IDGD && element_type == "OUTPUT" {
+                let text = if element_type == "OUTPUT" {
                     strip_trailing_reminder(raw)
                 } else {
                     raw
                 };
-                if !text.is_empty() {
+                if !text.is_empty() && !crate::effect_text::is_empty_sentinel(text) {
                     translations.insert(locale.to_string(), text.to_string());
                 }
             }
@@ -589,12 +588,23 @@ impl NonUniqueIndex {
     }
 }
 
+fn clear_roar_files(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("roar") {
+            fs::remove_file(&path).with_context(|| format!("remove stale {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Writes one `.roar` per non-empty entry, plus an `_index.json` array of the names that got a
 /// file. Unlike faction/rarity/product (a small fixed code space the HTTP loader can just probe
 /// with `has_file`), set/type/subtype are open-ended — a new set release adds new values — so the
 /// loader needs this list rather than guessing which files might exist.
 fn write_named_bitmaps(dir: &Path, bitmaps: &BTreeMap<String, RoaringBitmap>) -> Result<()> {
-    fs::create_dir_all(dir)?;
+    clear_roar_files(dir)?;
     let mut present: Vec<&str> = Vec::new();
     for (name, bitmap) in bitmaps {
         if bitmap.is_empty() {
@@ -614,7 +624,7 @@ fn write_coded_bitmaps(
     buckets: &BTreeMap<u8, RoaringBitmap>,
     reference_from_code: fn(u8) -> Option<&'static str>,
 ) -> Result<()> {
-    fs::create_dir_all(dir)?;
+    clear_roar_files(dir)?;
     for (code, bitmap) in buckets {
         if bitmap.is_empty() {
             continue;
@@ -1150,7 +1160,8 @@ fn build_print_effects(
         let trigger_slot = row
             .trigger_id
             .and_then(|id| texts.get(&id))
-            .map(|t| t.slot.as_str());
+            .map(|t| t.slot.trim())
+            .filter(|s| !s.is_empty());
 
         let ids: Vec<i64> = [row.trigger_id, row.condition_id, row.effect_id]
             .into_iter()
@@ -1397,10 +1408,14 @@ pub fn build_nonunique_index(
     fs::write(nonunique_out.join("card_types.json"), card_types_json)
         .with_context(|| format!("write {}", nonunique_out.join("card_types.json").display()))?;
 
+    let keywords_path = nonunique_out.join("keywords.json");
     if !refs.keywords_map.is_empty() {
         let keywords_json = serde_json::to_string(&refs.keywords_map)?;
-        fs::write(nonunique_out.join("keywords.json"), keywords_json)
-            .with_context(|| format!("write {}", nonunique_out.join("keywords.json").display()))?;
+        fs::write(&keywords_path, keywords_json)
+            .with_context(|| format!("write {}", keywords_path.display()))?;
+    } else if keywords_path.exists() {
+        fs::remove_file(&keywords_path)
+            .with_context(|| format!("remove stale {}", keywords_path.display()))?;
     }
 
     let built_at_secs = SystemTime::now()
