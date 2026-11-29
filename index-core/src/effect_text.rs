@@ -6,6 +6,62 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::card::LocaleText;
+
+/// Canonical fragment role (`TRIGGER`, `CONDITION`, `OUTPUT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EffectElementType {
+    Trigger,
+    Condition,
+    Output,
+}
+
+impl EffectElementType {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "TRIGGER" => Some(Self::Trigger),
+            "CONDITION" => Some(Self::Condition),
+            "OUTPUT" => Some(Self::Output),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trigger => "TRIGGER",
+            Self::Condition => "CONDITION",
+            Self::Output => "OUTPUT",
+        }
+    }
+}
+
+/// Shared string view over localized fragment maps (`BTreeMap<String, String>` and
+/// `BTreeMap<String, LocaleText>`).
+pub trait TranslationText {
+    fn as_str(&self) -> &str;
+}
+
+impl TranslationText for String {
+    fn as_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl TranslationText for LocaleText {
+    fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+/// True when the `en_US` translation is a pure parenthetical rules-reminder fragment.
+pub fn is_pure_reminder_translations<T: TranslationText>(
+    translations: &BTreeMap<String, T>,
+) -> bool {
+    translations
+        .get("en_US")
+        .is_some_and(|t| is_pure_reminder_text(t.as_str()))
+}
+
 /// Canonicalize a keyword reference or bracket token (e.g. `FLEETING_CHAR` -> `FLEETING`,
 /// `AFTER YOU` -> `AFTER_YOU`, `TOUGH 1` -> `TOUGH`, `RESUPPLY_INF` -> `RESUPPLY`).
 /// Returns `None` for empty strings and invisible marker tokens (`BB`).

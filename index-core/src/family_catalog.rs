@@ -66,10 +66,9 @@ impl FamilyCatalog {
     }
 }
 
-/// Reads `<cardsdata_root>/data/csv/{CardFamilies,CardFamilySubTypes}.csv` into one catalog.
-pub fn build_family_catalog(cardsdata_root: &Path) -> Result<FamilyCatalog> {
-    let csv_root = cardsdata_root.join("data").join("csv");
-
+/// Reads `<cardsdata_root>/data/csv/CardFamilySubTypes.csv` into `family_id -> [UPPERCASE_SUBTYPE]`,
+/// deduplicating per family while preserving order.
+pub fn load_card_family_subtypes(csv_root: &Path) -> Result<BTreeMap<i64, Vec<String>>> {
     let mut subtypes_by_family: BTreeMap<i64, Vec<String>> = BTreeMap::new();
     for row in read_all::<CardFamilySubTypeRow>(&csv_root.join("CardFamilySubTypes.csv"))? {
         let norm = row.card_sub_type_reference.trim().to_ascii_uppercase();
@@ -80,6 +79,14 @@ pub fn build_family_catalog(cardsdata_root: &Path) -> Result<FamilyCatalog> {
             }
         }
     }
+    Ok(subtypes_by_family)
+}
+
+/// Reads `<cardsdata_root>/data/csv/{CardFamilies,CardFamilySubTypes}.csv` into one catalog.
+pub fn build_family_catalog(cardsdata_root: &Path) -> Result<FamilyCatalog> {
+    let csv_root = cardsdata_root.join("data").join("csv");
+
+    let subtypes_by_family = load_card_family_subtypes(&csv_root)?;
 
     let mut families = Vec::new();
     for row in read_all::<CardFamilyRow>(&csv_root.join("CardFamilies.csv"))? {

@@ -31,7 +31,7 @@ const IDGD_CONDITION_ABSENT: u32 = 191;
 
 pub use crate::effect_text::{
     canonical_keyword, expand_keyword_tokens, is_empty_sentinel, is_pure_reminder_text,
-    strip_trailing_reminder,
+    strip_trailing_reminder, EffectElementType,
 };
 use crate::roar_io::write_roar_if_nonempty;
 
@@ -218,7 +218,7 @@ impl NonUniqueCatalog {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NonUniqueAbilityLine {
     pub is_echo: bool,
-    /// 1-based line number within `main` (`1..=N`) or `echo` (`1..=N`).
+    /// 1-based line number within `main` (`1..=N`) or `echo` (always `1`).
     pub line: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<u32>,
@@ -239,8 +239,6 @@ pub struct NonUniqueIdGdEntry {
     pub is_echo: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub main_lines: Vec<u8>,
-    #[serde(default)]
-    pub has_ec: bool,
     /// True when every non-unique print referencing this fragment is a `SPELL`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spell_only: bool,
@@ -255,9 +253,23 @@ struct IdGdMeta {
     is_main: bool,
     is_echo: bool,
     main_lines: BTreeSet<u8>,
-    has_ec: bool,
     has_non_spell: bool,
     card_types: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NonUniqueLineKey {
+    Main(u8),
+    Echo,
+}
+
+impl NonUniqueLineKey {
+    fn suffix(self) -> String {
+        match self {
+            Self::Main(n) => format!("m{n}"),
+            Self::Echo => "ec".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -287,7 +299,7 @@ pub struct NonUniqueIndexBuilder {
     errated: RoaringBitmap,
     suspended: RoaringBitmap,
     id_gd_whole: BTreeMap<u32, RoaringBitmap>,
-    id_gd_per_line: BTreeMap<(u32, String), RoaringBitmap>,
+    id_gd_per_line: BTreeMap<(u32, NonUniqueLineKey), RoaringBitmap>,
     id_gd_meta: BTreeMap<u32, IdGdMeta>,
 }
 
@@ -387,10 +399,10 @@ impl NonUniqueIndexBuilder {
         }
 
         for ability in &record.abilities {
-            let line_suffix = if ability.is_echo {
-                "ec".to_string()
+            let line_key = if ability.is_echo {
+                NonUniqueLineKey::Echo
             } else {
-                format!("m{}", ability.line)
+                NonUniqueLineKey::Main(ability.line)
             };
             for id in [ability.trigger, ability.condition, ability.output]
                 .into_iter()
@@ -401,13 +413,12 @@ impl NonUniqueIndexBuilder {
                     .or_default()
                     .insert(print_index);
                 self.id_gd_per_line
-                    .entry((id, line_suffix.clone()))
+                    .entry((id, line_key))
                     .or_default()
                     .insert(print_index);
                 let meta = self.id_gd_meta.entry(id).or_default();
                 if ability.is_echo {
                     meta.is_echo = true;
-                    meta.has_ec = true;
                 } else {
                     meta.is_main = true;
                     meta.main_lines.insert(ability.line);
@@ -469,7 +480,7 @@ pub struct NonUniqueIndex {
     errated: RoaringBitmap,
     suspended: RoaringBitmap,
     id_gd_whole: BTreeMap<u32, RoaringBitmap>,
-    id_gd_per_line: BTreeMap<(u32, String), RoaringBitmap>,
+    id_gd_per_line: BTreeMap<(u32, NonUniqueLineKey), RoaringBitmap>,
     id_gd_meta: BTreeMap<u32, IdGdMeta>,
 }
 
@@ -536,8 +547,8 @@ impl NonUniqueIndex {
             for (id_gd, bitmap) in &self.id_gd_whole {
                 write_roar_if_nonempty(&id_gd_dir.join(format!("{id_gd}.roar")), bitmap)?;
             }
-            for ((id_gd, suffix), bitmap) in &self.id_gd_per_line {
-                write_roar_if_nonempty(&id_gd_dir.join(format!("{id_gd}_{suffix}.roar")), bitmap)?;
+            for ((id_gd, line_key), bitmap) in &self.id_gd_per_line {
+                write_roar_if_nonempty(&id_gd_dir.join(format!("{id_gd}_{}.roar", line_key.suffix())), bitmap)?;
             }
         }
 
@@ -553,17 +564,24 @@ impl NonUniqueIndex {
             let Some(frag) = fragments.get(&(id_gd as i64)) else {
                 continue;
             };
-            let element_type = match frag.fragment_type.trim().to_ascii_uppercase().as_str() {
-                "TRIGGER" => "TRIGGER".to_string(),
-                "CONDITION" => "CONDITION".to_string(),
-                "OUTPUT" => "OUTPUT".to_string(),
-                other if !other.is_empty() => other.to_string(),
-                _ => "OUTPUT".to_string(),
+            let parsed_type = EffectElementType::parse(&frag.fragment_type);
+            let element_type = match parsed_type {
+                Some(t) => t.as_str().to_string(),
+                None => {
+                    let trimmed = frag.fragment_type.trim();
+                    if trimmed.is_empty() {
+                        EffectElementType::Output.as_str().to_string()
+                    } else {
+                        trimmed.to_ascii_uppercase()
+                    }
+                }
             };
             let mut translations = BTreeMap::new();
             for locale in LOCALES {
                 let raw = fragment_text_for_locale(frag, locale);
-                let text = if element_type == "OUTPUT" {
+                let text = if parsed_type == Some(EffectElementType::Output)
+                    || element_type == EffectElementType::Output.as_str()
+                {
                     strip_trailing_reminder(raw)
                 } else {
                     raw
@@ -579,7 +597,6 @@ impl NonUniqueIndex {
                 is_main: meta.is_main,
                 is_echo: meta.is_echo,
                 main_lines: meta.main_lines.iter().copied().collect(),
-                has_ec: meta.has_ec,
                 spell_only: !meta.has_non_spell,
                 card_types: meta.card_types.iter().cloned().collect(),
             });
@@ -743,14 +760,6 @@ struct CardFamilyTypeRow {
     id: i64,
     #[serde(rename = "CardTypeReference")]
     card_type_reference: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct CardFamilySubTypeRow {
-    #[serde(rename = "CardFamilyId")]
-    card_family_id: i64,
-    #[serde(rename = "CardSubTypeReference")]
-    card_sub_type_reference: String,
 }
 
 /// One row of `NonUnique/<set>/PrintEffectFragments.csv` — same shape as the unique side's
@@ -945,16 +954,7 @@ impl NonUniqueReferentials {
                 .map(|r| (r.id, r.card_type_reference))
                 .collect();
 
-        let mut subtypes_by_family: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-        for row in read_all::<CardFamilySubTypeRow>(&csv_root.join("CardFamilySubTypes.csv"))? {
-            let norm = row.card_sub_type_reference.trim().to_ascii_uppercase();
-            if !norm.is_empty() {
-                let list = subtypes_by_family.entry(row.card_family_id).or_default();
-                if !list.contains(&norm) {
-                    list.push(norm);
-                }
-            }
-        }
+        let subtypes_by_family = crate::family_catalog::load_card_family_subtypes(&csv_root)?;
 
         let artists: BTreeMap<i64, String> =
             read_optional_all::<ArtistCsvRow>(&csv_root.join("Artists.csv"))?
@@ -1142,7 +1142,6 @@ fn build_print_effects(
     let mut kw_set: BTreeSet<String> = BTreeSet::new();
     let mut abilities: Vec<NonUniqueAbilityLine> = Vec::new();
     let mut main_line_idx: u8 = 0;
-    let mut echo_line_idx: u8 = 0;
 
     for row in rows {
         let trigger_slot = row
@@ -1181,8 +1180,7 @@ fn build_print_effects(
                 .is_some_and(|f| is_pure_reminder_text(&f.text_en_us));
         if !is_pure_reminder && (pos_t.is_some() || pos_c.is_some() || pos_o.is_some()) {
             let line = if is_echo {
-                echo_line_idx = echo_line_idx.saturating_add(1);
-                echo_line_idx
+                1
             } else {
                 main_line_idx = main_line_idx.saturating_add(1);
                 main_line_idx

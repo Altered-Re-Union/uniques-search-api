@@ -368,13 +368,19 @@ fn bitmap_intersect_buckets_on_line(
 ) -> Option<RoaringBitmap> {
     let mut groups: Vec<RoaringBitmap> = Vec::new();
     if !triggers.is_empty() {
-        groups.push(bitmap_line_any_ids(state, line, triggers));
+        groups.push(crate::index::unified_effects::union_unique_on_line(
+            state, line, triggers,
+        ));
     }
     if !conditions.is_empty() {
-        groups.push(bitmap_line_any_ids(state, line, conditions));
+        groups.push(crate::index::unified_effects::union_unique_on_line(
+            state, line, conditions,
+        ));
     }
     if !outputs.is_empty() {
-        groups.push(bitmap_line_any_ids(state, line, outputs));
+        groups.push(crate::index::unified_effects::union_unique_on_line(
+            state, line, outputs,
+        ));
     }
     let mut it = groups.into_iter();
     let mut bmp = it.next()?;
@@ -382,10 +388,6 @@ fn bitmap_intersect_buckets_on_line(
         bmp &= g;
     }
     Some(bmp)
-}
-
-fn bitmap_line_any_ids(state: &UniquesIndex, line: EffectLine, ids: &[u32]) -> RoaringBitmap {
-    crate::index::unified_effects::union_unique_on_line(state, line, ids)
 }
 
 pub(crate) fn card_v2_from_index(

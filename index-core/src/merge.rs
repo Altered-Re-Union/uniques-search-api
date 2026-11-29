@@ -537,17 +537,8 @@ fn merge_id_gd(
     let mut sizes: BTreeMap<u32, u64> = BTreeMap::new();
 
     for id in all_ids {
-        let mut merged = RoaringBitmap::new();
-        for src in sources {
-            let src_path = src.dir.join("id_gd").join(format!("{id}.roar"));
-            if !src_path.exists() {
-                continue;
-            }
-            let bmp = crate::roar_io::read_roar(&src_path).with_context(|| format!("load {}", src_path.display()))?;
-            let mapping = plan.mapping.get(&src.set).expect("mapping exists");
-            insert_remapped_bitmap(&mut merged, &bmp, mapping);
-        }
-
+        let rel = Path::new("id_gd").join(format!("{id}.roar"));
+        let merged = merge_bitmap_files(plan, sources, &rel)?;
         if merged.is_empty() {
             continue;
         }
@@ -563,29 +554,10 @@ fn merge_id_gd(
     // Merge per-effect-line idGd bitmaps (if present in any source).
     for id in sizes.keys().copied().collect::<Vec<_>>() {
         for line in [EffectLine::M1, EffectLine::M2, EffectLine::M3, EffectLine::Ec] {
-            let mut merged = RoaringBitmap::new();
-            for src in sources {
-                let src_path = src
-                    .dir
-                    .join("id_gd")
-                    .join(format!("{id}_{}.roar", line.suffix()));
-                if !src_path.exists() {
-                    continue;
-                }
-                let bmp = crate::roar_io::read_roar(&src_path)
-                    .with_context(|| format!("load {}", src_path.display()))?;
-                let mapping = plan.mapping.get(&src.set).expect("mapping exists");
-                insert_remapped_bitmap(&mut merged, &bmp, mapping);
-            }
-
-            if merged.is_empty() {
-                continue;
-            }
-
-            let out_path = out_dir.join(format!("{id}_{}.roar", line.suffix()));
-            let mut bytes = Vec::new();
-            merged.serialize_into(&mut bytes)?;
-            fs::write(&out_path, bytes)?;
+            let file_name = format!("{id}_{}.roar", line.suffix());
+            let rel = Path::new("id_gd").join(&file_name);
+            let merged = merge_bitmap_files(plan, sources, &rel)?;
+            crate::roar_io::write_roar_if_nonempty(&out_dir.join(file_name), &merged)?;
         }
     }
 
@@ -696,26 +668,14 @@ fn merge_stats(out: &Path, plan: &MergePlan, sources: &[SourceIndex]) -> Result<
         fs::create_dir_all(&field_dir)?;
 
         for value in 0u8..=15u8 {
-            let mut merged = RoaringBitmap::new();
-            for src in sources {
-                let src_path = src
-                    .dir
-                    .join("stats")
-                    .join(field.dir_name())
-                    .join(format!("{value:02}.roar"));
-                if !src_path.exists() {
-                    continue;
-                }
-                let bmp = crate::roar_io::read_roar(&src_path)?;
-                let mapping = plan.mapping.get(&src.set).expect("mapping exists");
-                insert_remapped_bitmap(&mut merged, &bmp, mapping);
-            }
-
+            let file_name = format!("{value:02}.roar");
+            let rel = Path::new("stats").join(field.dir_name()).join(&file_name);
+            let merged = merge_bitmap_files(plan, sources, &rel)?;
             if merged.is_empty() {
                 continue;
             }
 
-            let out_path = field_dir.join(format!("{value:02}.roar"));
+            let out_path = field_dir.join(&file_name);
             let mut bytes = Vec::new();
             merged.serialize_into(&mut bytes)?;
             fs::write(out_path, bytes)?;

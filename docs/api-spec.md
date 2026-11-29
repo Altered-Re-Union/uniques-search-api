@@ -477,12 +477,15 @@ GET /api/v2/card/ALT_COREKS_B_AX_05_U_161
 
 ## GET `/api/v2/effects` Response
 
-Accepts optional `?kind=unified` (default — returns the unified unique + non-unique effect catalog)
-or `?kind=unique` (returns the unique-only catalog). Pure parenthetical rules-reminder fragments
-are omitted, and trailing standalone reminders are stripped from `output` labels.
+Accepts optional `?kind=unified` or `?kind=all` (default — returns the unified unique + non-unique
+effect catalog), `?kind=unique` (returns the unique-only catalog), or `?kind=nonunique` (returns
+the non-unique-only catalog). Pure parenthetical rules-reminder fragments are omitted, and trailing
+standalone reminders are stripped from `output` labels.
 
-Each item in `triggers`, `conditions`, and `output` includes `idGd`, `text`, `isEcho`, `isMain`,
-`spellOnly`, `cardTypes`, and `duplicatedIdGd`.
+Each item in `triggers`, `conditions`, and `output` includes `idGd`, `text`, `isEcho`, and `isMain`,
+plus optional fields omitted when false/empty: `spellOnly` (`true` when only `SPELL` non-uniques
+carry the fragment), `cardTypes` (distinct card type references), and `duplicatedIdGd` (collapsed
+alias IDs).
 
 ```
 {

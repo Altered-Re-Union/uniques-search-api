@@ -126,42 +126,53 @@ impl UniquesIndex {
         self.effect_expanded_by_id_locale = expanded;
     }
 
-    fn bitmap_for_effect_text_in_locale(&self, locale: &str, term: &str) -> RoaringBitmap {
-        let Some(entries) = self.effect_keys_by_locale.get(locale) else {
-            return RoaringBitmap::new();
-        };
+    fn effect_keys_bitmap(
+        entries: &[(u32, Vec<String>)],
+        whole: &BTreeMap<u32, RoaringBitmap>,
+        needle: &str,
+    ) -> RoaringBitmap {
         let mut out = RoaringBitmap::new();
         for (id_gd, keys) in entries {
-            if keys.iter().any(|k| k.contains(term)) {
-                if let Some(bmp) = self.id_gd_whole.get(id_gd) {
+            if keys.iter().any(|k| k.contains(needle)) {
+                if let Some(bmp) = whole.get(id_gd) {
                     out |= bmp;
                 }
             }
         }
+        out
+    }
+
+    fn intersect_terms_in_locale<'a>(
+        terms: impl IntoIterator<Item = &'a str>,
+        mut term_bitmap: impl FnMut(&str) -> RoaringBitmap,
+    ) -> Option<RoaringBitmap> {
+        let mut acc: Option<RoaringBitmap> = None;
+        for term in terms {
+            let bmp = term_bitmap(term);
+            acc = Some(match acc {
+                Some(cur) => cur & bmp,
+                None => bmp,
+            });
+            if acc.as_ref().is_some_and(RoaringBitmap::is_empty) {
+                break;
+            }
+        }
+        acc
+    }
+
+    fn bitmap_for_effect_text_in_locale(&self, locale: &str, term: &str) -> RoaringBitmap {
+        let Some(entries) = self.effect_keys_by_locale.get(locale) else {
+            return RoaringBitmap::new();
+        };
+        let mut out = Self::effect_keys_bitmap(entries, &self.id_gd_whole, term);
         // Quoted multi-word phrases may span adjacent fragments (e.g., Trigger + Condition/Output
         // or consecutive effect lines). Use word-level candidates and verify on CompactCardView.
         if term.contains(' ') {
             let words: Vec<&str> = term.split_whitespace().collect();
             if words.len() >= 2 {
-                let mut candidates: Option<RoaringBitmap> = None;
-                for &w in &words {
-                    let mut word_bmp = RoaringBitmap::new();
-                    for (id_gd, keys) in entries {
-                        if keys.iter().any(|k| k.contains(w)) {
-                            if let Some(bmp) = self.id_gd_whole.get(id_gd) {
-                                word_bmp |= bmp;
-                            }
-                        }
-                    }
-                    candidates = Some(match candidates {
-                        Some(cur) => cur & word_bmp,
-                        None => word_bmp,
-                    });
-                    if candidates.as_ref().is_some_and(RoaringBitmap::is_empty) {
-                        break;
-                    }
-                }
-                if let Some(mut cand) = candidates {
+                if let Some(mut cand) = Self::intersect_terms_in_locale(words, |w| {
+                    Self::effect_keys_bitmap(entries, &self.id_gd_whole, w)
+                }) {
                     cand -= &out;
                     for card_index in cand.iter() {
                         if self.card_effect_text_matches_phrase(card_index, locale, term) {
@@ -214,18 +225,10 @@ impl UniquesIndex {
         };
         let mut out = RoaringBitmap::new();
         for locale in self.effect_keys_by_locale.keys() {
-            let mut acc: Option<RoaringBitmap> = None;
-            for term in parsed.terms() {
-                let term_bmp = self.bitmap_for_effect_text_in_locale(locale, term.as_str());
-                acc = Some(match acc {
-                    Some(cur) => cur & term_bmp,
-                    None => term_bmp,
-                });
-                if acc.as_ref().is_some_and(RoaringBitmap::is_empty) {
-                    break;
-                }
-            }
-            if let Some(lb) = acc {
+            if let Some(lb) = Self::intersect_terms_in_locale(
+                parsed.terms().iter().map(String::as_str),
+                |term| self.bitmap_for_effect_text_in_locale(locale, term),
+            ) {
                 out |= lb;
             }
         }
@@ -248,21 +251,16 @@ impl UniquesIndex {
         locales.extend(self.name_search_index.locales());
 
         for locale in locales {
-            let mut acc: Option<RoaringBitmap> = None;
-            for term in parsed.terms() {
-                let mut term_bmp = self
-                    .name_search_index
-                    .bitmap_for_locale_term(&self.catalog, locale, term.as_str());
-                term_bmp |= self.bitmap_for_effect_text_in_locale(locale, term.as_str());
-                acc = Some(match acc {
-                    Some(cur) => cur & term_bmp,
-                    None => term_bmp,
-                });
-                if acc.as_ref().is_some_and(RoaringBitmap::is_empty) {
-                    break;
-                }
-            }
-            if let Some(lb) = acc {
+            if let Some(lb) = Self::intersect_terms_in_locale(
+                parsed.terms().iter().map(String::as_str),
+                |term| {
+                    let mut term_bmp = self
+                        .name_search_index
+                        .bitmap_for_locale_term(&self.catalog, locale, term);
+                    term_bmp |= self.bitmap_for_effect_text_in_locale(locale, term);
+                    term_bmp
+                },
+            ) {
                 out |= lb;
             }
         }

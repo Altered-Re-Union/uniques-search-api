@@ -1091,6 +1091,13 @@ async fn effects_endpoints_filter_reminders_strip_sentinels_and_validate_kind() 
     assert_eq!(status, 200);
     assert!(uniq_only["output"].is_array());
 
+    let (status, nu_only) = get_json(&state, "/api/v2/effects?kind=nonunique").await;
+    assert_eq!(status, 200);
+    assert!(nu_only["output"].is_array());
+    assert!(nu_only["output"].as_array().unwrap().iter().any(|e| e["idGd"] == 3));
+    // Unique-only condition 2 (from minimal_index) is not present on non-uniques.
+    assert!(!nu_only["conditions"].as_array().unwrap().iter().any(|e| e["idGd"] == 2));
+
     let (status, _bad) = get_json(&state, "/api/v2/effects?kind=bogus").await;
     assert_eq!(status, 400);
 
@@ -1291,4 +1298,101 @@ async fn pure_reminder_nonunique_id_gd_validates_symmetrically_with_unique() {
         .unwrap()
         .iter()
         .any(|e| e["idGd"] == 555));
+}
+
+#[tokio::test]
+async fn effects_filtered_honors_match_count_and_echo_line_stays_one() {
+    let root_dir = std::env::temp_dir().join(format!("unified_mc_{}", uuid::Uuid::new_v4()));
+    let _guard = TempGuard(root_dir.clone());
+    fs::create_dir_all(&root_dir).unwrap();
+    let idx_dir = root_dir.join("idx");
+    let bundle_dir = idx_dir.join("CORE");
+    copy_dir_recursive(Path::new(FIXTURE_INDEX), &bundle_dir);
+
+    let cardsdata = root_dir.join("cardsdata");
+    let csv_root = cardsdata.join("data").join("csv");
+    let core_dir = csv_root.join("NonUnique").join("CORE");
+    fs::create_dir_all(&core_dir).unwrap();
+    fs::write(
+        csv_root.join("Sets.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCORE,Core,Coeur,,,\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("Artists.csv"), "Id,NickName\n7,Artist\n").unwrap();
+    fs::write(
+        csv_root.join("CardTypes.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCHARACTER,Character,Personnage,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardFamilies.csv"),
+        "Id,Reference,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n1,F1,CHARACTER,Alpha,Alpha,,,\n2,F2,CHARACTER,Beta,Beta,,,\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("CardFamilySubTypes.csv"), "CardFamilyId,CardSubTypeReference\n").unwrap();
+    fs::write(csv_root.join("CardSubTypes.csv"), "Reference,Name_en_US\n").unwrap();
+    fs::write(
+        csv_root.join("Keywords.csv"),
+        "Reference,DisplayWeb_en_US,DisplayWeb_fr_FR,DisplayWeb_es_ES,DisplayWeb_de_DE,DisplayWeb_it_IT\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("Factions.csv"), "Reference,Name_en_US\nAX,Axiom\n").unwrap();
+    fs::write(
+        csv_root.join("EffectFragments.csv"),
+        "IdGd,Type,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n\
+24,TRIGGER,,MAIN_EFFECT,{J},{J},{J},{J},{J}\n\
+192,TRIGGER,,ECHO_EFFECT,{D} :,{D} :,{D} :,{D} :,{D}:\n\
+901,OUTPUT,,,Repeat output.,Repeat output.,,,\n\
+902,OUTPUT,,,Single output.,Single output.,,,\n\
+903,OUTPUT,,,Echo one.,Echo one.,,,\n\
+904,OUTPUT,,,Echo two.,Echo two.,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("NonUniquePrints.csv"),
+        "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n\
+1,ALT_CORE_B_AX_01_C,1,CORE,AX,C,B,0,7,BTG-001-C,1,1,1,1,1,,,0,0,0\n\
+2,ALT_CORE_B_AX_02_C,2,CORE,AX,C,B,0,7,BTG-002-C,1,1,1,1,1,,,0,0,0\n",
+    )
+    .unwrap();
+    // Print 1 has 901 twice on MAIN_EFFECT (lines 1 & 2) + 902 once + two ECHO lines (both must get line=1).
+    fs::write(
+        core_dir.join("PrintEffectFragments.csv"),
+        "PrintId,DisplayIndex,TriggerId,ConditionId,EffectId\n\
+1,0,24,,901\n\
+1,1,24,,901\n\
+1,0,192,,903\n\
+1,1,192,,904\n\
+2,0,24,,902\n",
+    )
+    .unwrap();
+
+    build_nonunique_index(&cardsdata, &["CORE".to_string()], &idx_dir).unwrap();
+    let mut settings = ServerState::for_test(load_index(Path::new(FIXTURE_INDEX)).unwrap())
+        .settings
+        .as_ref()
+        .clone();
+    settings.index.path = Some(bundle_dir.to_string_lossy().into_owned());
+    let server = ServerState::for_test(load_app_state(&settings).unwrap());
+
+    // matchCount=2 must return only 901 (not 902, which only occurs once on Print 2).
+    let (status, filt) = get_json(
+        &server,
+        "/api/v2/effects/filtered?editing=output:0&effect[0][matchCount]=2&kind=nonunique",
+    )
+    .await;
+    assert_eq!(status, 200, "filt: {filt}");
+    assert_eq!(filt["idGds"], serde_json::json!([901]));
+
+    // Every echo ability on a multi-echo non-unique print must have `line: 1` per api-spec.md.
+    let (status, card) = get_json(&server, "/api/v2/card/ALT_CORE_B_AX_01_C").await;
+    assert_eq!(status, 200);
+    let echo_lines: Vec<u64> = card["abilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ab| ab["kind"] == "echo")
+        .map(|ab| ab["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(echo_lines, vec![1, 1]);
 }

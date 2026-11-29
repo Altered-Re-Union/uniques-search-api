@@ -398,7 +398,7 @@ pub(crate) fn parse_effect_slots(params: &QueryMultiMap) -> ApiResult<Vec<Effect
         .collect())
 }
 
-fn parse_match_count(params: &QueryMultiMap, key: &str) -> ApiResult<u8> {
+pub(crate) fn parse_match_count(params: &QueryMultiMap, key: &str) -> ApiResult<u8> {
     let raw = get_first(params, key).unwrap_or("1").trim();
     let value = raw
         .parse::<u8>()

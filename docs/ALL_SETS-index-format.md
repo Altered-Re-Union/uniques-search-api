@@ -94,6 +94,20 @@ ALL_SETS/
     AX.roar BR.roar LY.roar MU.roar OR.roar YZ.roar
   families.json         # CardsData builds only
   artist_credits.json   # CardsData builds only: printed artist credit -> searchable names
+  nonunique/            # Built via `cli-indexer build-nonunique` (optional co-located non-unique index)
+    manifest.json
+    catalog.json
+    cards.bin
+    prints.json
+    card_types.json
+    effect_text.json
+    keywords.json       # Localized keyword displays (`keyword_ref -> locale -> display_text`)
+    idgd_catalog.json   # Structured positive `idGd` catalog (`entries[]` with `spell_only`, `card_types`, `main_lines`)
+    id_gd/
+      <id_gd>.roar
+      <id_gd>_m1.roar .. <id_gd>_mN.roar
+      <id_gd>_ec.roar
+    factions/ rarity/ product/ set/ type/ subtype/ family/ keywords/ stats/ status/ cost_relations/
 ```
 
 `artist_credits.json` is described in [`api-spec.md`](api-spec.md#get-apiv2artists) (optional: an
@@ -722,6 +736,16 @@ For each matching `card_index`:
   - `is_echo` distinguishes main-effect vs echo-effect idGds (`null` = indexed in both; treat as invalid).
   - Nested `m1`/`m2`/`m3`/`ec` objects are omitted when the corresponding per-line file was not written.
 - **Query tools**: `cli-indexer query` and `bench-query` default to per-line bitmaps; `--whole-card` selects `{id}.roar` only. Indexes built before per-line bitmaps were added must be rebuilt for default query to return results.
+
+---
+
+## Non-unique sub-index (`nonunique/`)
+
+When built via `cli-indexer build-nonunique`, the following structured effect and localization artifacts live under `nonunique/`:
+
+- **`nonunique/id_gd/*.roar`**: sparse Roaring bitmaps indexed by `print_index`, written as `<id_gd>.roar` (whole print), `<id_gd>_m<N>.roar` (1-based main effect line), and `<id_gd>_ec.roar` (echo/support slot).
+- **`nonunique/idgd_catalog.json`**: `{ "entries": [ { id_gd, element_type, translations, is_main, is_echo, main_lines, spell_only, card_types } ] }`, where `spell_only` is omitted when `false` and `card_types` lists distinct `CardTypeReference` values carrying that fragment (omitted when empty).
+- **`nonunique/keywords.json`**: `{ "<KEYWORD_REF>": { "<locale>": "<display_text>" } }` used at load time for localized effect-text search expansion.
 
 ---
 

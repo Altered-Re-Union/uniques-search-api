@@ -5,7 +5,7 @@
 //! - Canonical `idGd -> element_type` lookup (eliminates per-request `BTreeMap` rebuilds).
 //! - Pre-canonicalized non-unique per-line bitmaps (unions alias `idGd`s onto their canonical ID
 //!   once at snapshot assembly, eliminating O(N) `equivalent_ids` scans per query).
-//! - Pre-serialized unified `/api/v2/effects` response body.
+//! - Pre-serialized unified and non-unique `/api/v2/effects` response bodies.
 //! - Filter validation, non-unique slot/support matching, and dual-branch reachability for
 //!   `/api/v2/effects/filtered`.
 
@@ -14,12 +14,13 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use index_core::bitmap::EffectLine;
+use index_core::effect_text::is_pure_reminder_translations;
 use index_core::idgd_collapse::IdGdAliasMap;
 use roaring::RoaringBitmap;
 
 use crate::http::api::cards::models::{AbilityFilters, IdGdSelector};
 use crate::http::api::effects::list::{
-    build_unified_effects_list, is_pure_reminder_translations, serialize_effects_list,
+    build_nonunique_effects_list, build_unified_effects_list, serialize_effects_list,
 };
 use crate::index::loader::NonUniqueEffectLine;
 use crate::index::{NonUniqueQueryIndex, UniquesIndex};
@@ -50,6 +51,13 @@ pub(crate) enum Region {
     Main(u32),
     /// The support/echo slot. Searches line Ec.
     Support,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AbilityParts<'a> {
+    pub(crate) triggers: &'a [u32],
+    pub(crate) conditions: &'a [u32],
+    pub(crate) outputs: &'a [u32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +166,7 @@ pub(crate) struct ReachableIdGdQuery<'a> {
     pub(crate) region: Region,
     pub(crate) co1: &'a [u32],
     pub(crate) co2: &'a [u32],
+    pub(crate) min_matches: usize,
 }
 
 pub struct UnifiedEffectIndex {
@@ -170,8 +179,10 @@ pub struct UnifiedEffectIndex {
     /// Distinct canonical `idGd`s present in the non-unique branch, grouped by element_type.
     nu_ids_by_type: BTreeMap<String, Vec<u32>>,
     nu_max_main_lines: u8,
-    /// Pre-serialized JSON body for `GET /api/v2/effects`.
+    /// Pre-serialized JSON body for `GET /api/v2/effects` (unified).
     effects_body: Arc<Bytes>,
+    /// Pre-serialized JSON body for `GET /api/v2/effects?kind=nonunique`.
+    nonunique_effects_body: Arc<Bytes>,
 }
 
 impl UnifiedEffectIndex {
@@ -224,30 +235,21 @@ impl UnifiedEffectIndex {
             .map(|(k, s)| (k, s.into_iter().collect()))
             .collect();
 
-        let effects_body = match nonunique.filter(|nu| !nu.idgd_catalog.is_empty()) {
+        let empty_nu_body = || {
+            Arc::new(Bytes::from_static(
+                b"{\"triggers\":[],\"conditions\":[],\"output\":[]}",
+            ))
+        };
+
+        let (effects_body, nonunique_effects_body) = match nonunique.filter(|nu| !nu.idgd_catalog.is_empty()) {
             Some(nu) => {
-                // Derive card_types per raw non-unique idGd directly from the loaded bitmaps so
-                // prebuilt indexes without persisted `card_types` still report exact card types.
-                let mut nu_card_types: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-                if !nu.card_type.is_empty() {
-                    for (&raw_id, id_bmp) in &nu.id_gd_whole {
-                        let types: Vec<String> = nu
-                            .card_type
-                            .iter()
-                            .filter(|(_, ct_bmp)| !id_bmp.is_disjoint(ct_bmp))
-                            .map(|(ct, _)| ct.clone())
-                            .collect();
-                        if !types.is_empty() {
-                            nu_card_types.insert(raw_id, types);
-                        }
-                    }
-                }
-                let list = build_unified_effects_list(
+                let nu_card_types = nu.derive_card_types_by_idgd();
+                let unified_list = build_unified_effects_list(
                     unique.idgd_catalog(),
                     Some(&nu.idgd_catalog),
                     Some(&nu_card_types),
                 );
-                match serialize_effects_list(&list) {
+                let unified_body = match serialize_effects_list(&unified_list) {
                     Ok(bytes) => Arc::new(bytes),
                     Err(e) => {
                         eprintln!(
@@ -255,9 +257,22 @@ impl UnifiedEffectIndex {
                         );
                         Arc::clone(unique.effects_body())
                     }
-                }
+                };
+                let nu_list = build_nonunique_effects_list(
+                    unique.idgd_catalog(),
+                    &nu.idgd_catalog,
+                    Some(&nu_card_types),
+                );
+                let nu_body = match serialize_effects_list(&nu_list) {
+                    Ok(bytes) => Arc::new(bytes),
+                    Err(e) => {
+                        eprintln!("failed to serialize nonunique effects list: {e:#}");
+                        empty_nu_body()
+                    }
+                };
+                (unified_body, nu_body)
             }
-            None => Arc::clone(unique.effects_body()),
+            None => (Arc::clone(unique.effects_body()), empty_nu_body()),
         };
 
         Self {
@@ -267,11 +282,16 @@ impl UnifiedEffectIndex {
             nu_ids_by_type,
             nu_max_main_lines,
             effects_body,
+            nonunique_effects_body,
         }
     }
 
     pub fn effects_body(&self) -> &Arc<Bytes> {
         &self.effects_body
+    }
+
+    pub fn nonunique_effects_body(&self) -> &Arc<Bytes> {
+        &self.nonunique_effects_body
     }
 
     /// Validate that every `idGd` in `filters` exists in the merged catalog and matches its slot
@@ -287,27 +307,19 @@ impl UnifiedEffectIndex {
     }
 
     /// Match one main-effect slot (`t`, `c`, `o`, `match_count`) across all non-unique main lines.
-    pub fn match_nonunique_slot(
+    pub(crate) fn match_nonunique_slot(
         &self,
         aliases: &IdGdAliasMap,
-        triggers: &[u32],
-        conditions: &[u32],
-        outputs: &[u32],
+        parts: AbilityParts<'_>,
         match_count: u8,
     ) -> Option<RoaringBitmap> {
-        if triggers.is_empty() && conditions.is_empty() && outputs.is_empty() {
+        if parts.triggers.is_empty() && parts.conditions.is_empty() && parts.outputs.is_empty() {
             return None;
         }
         let mut line_matches: Vec<RoaringBitmap> = Vec::new();
         for line in 1..=self.nu_max_main_lines {
             if let Some(bmp) = self
-                .nu_intersect_buckets_on_line(
-                    aliases,
-                    NonUniqueEffectLine::Main(line),
-                    triggers,
-                    conditions,
-                    outputs,
-                )
+                .nu_intersect_buckets_on_line(aliases, NonUniqueEffectLine::Main(line), parts)
                 .filter(|b| !b.is_empty())
             {
                 line_matches.push(bmp);
@@ -334,20 +346,12 @@ impl UnifiedEffectIndex {
     }
 
     /// Match the echo/support slot across non-unique prints.
-    pub fn match_nonunique_support(
+    pub(crate) fn match_nonunique_support(
         &self,
         aliases: &IdGdAliasMap,
-        triggers: &[u32],
-        conditions: &[u32],
-        outputs: &[u32],
+        parts: AbilityParts<'_>,
     ) -> Option<RoaringBitmap> {
-        self.nu_intersect_buckets_on_line(
-            aliases,
-            NonUniqueEffectLine::Echo,
-            triggers,
-            conditions,
-            outputs,
-        )
+        self.nu_intersect_buckets_on_line(aliases, NonUniqueEffectLine::Echo, parts)
     }
 
     /// Compute canonical `idGd`s of `query.part` reachable in `query.region` given the already-
@@ -363,11 +367,14 @@ impl UnifiedEffectIndex {
                 Region::Support => &SUPPORT_LINES,
             };
             collect_reachable_on_lines(
-                lines.iter().copied(),
-                query.unique_base,
-                query.co1,
-                query.co2,
-                candidate_ids,
+                LineReachabilityCtx {
+                    lines: lines.iter().copied(),
+                    base: query.unique_base,
+                    co1: query.co1,
+                    co2: query.co2,
+                    min_matches: query.min_matches,
+                    candidate_ids,
+                },
                 &mut reachable,
                 |line, ids| union_unique_on_line(query.unique, line, ids),
                 |id, line| query.unique.id_gd_per_line().get(&(id, line)),
@@ -382,11 +389,14 @@ impl UnifiedEffectIndex {
                 Region::Support => vec![NonUniqueEffectLine::Echo],
             };
             collect_reachable_on_lines(
-                nu_lines,
-                query.nonunique_base,
-                query.co1,
-                query.co2,
-                candidate_ids,
+                LineReachabilityCtx {
+                    lines: nu_lines,
+                    base: query.nonunique_base,
+                    co1: query.co1,
+                    co2: query.co2,
+                    min_matches: query.min_matches,
+                    candidate_ids,
+                },
                 &mut reachable,
                 |line, ids| self.nu_union_on_line(aliases, line, ids),
                 |canon_id, line| self.nu_per_line.get(&(canon_id, line)),
@@ -416,19 +426,17 @@ impl UnifiedEffectIndex {
         &self,
         aliases: &IdGdAliasMap,
         line: NonUniqueEffectLine,
-        triggers: &[u32],
-        conditions: &[u32],
-        outputs: &[u32],
+        parts: AbilityParts<'_>,
     ) -> Option<RoaringBitmap> {
         let mut groups: Vec<RoaringBitmap> = Vec::new();
-        if !triggers.is_empty() {
-            groups.push(self.nu_union_on_line(aliases, line, triggers));
+        if !parts.triggers.is_empty() {
+            groups.push(self.nu_union_on_line(aliases, line, parts.triggers));
         }
-        if !conditions.is_empty() {
-            groups.push(self.nu_union_on_line(aliases, line, conditions));
+        if !parts.conditions.is_empty() {
+            groups.push(self.nu_union_on_line(aliases, line, parts.conditions));
         }
-        if !outputs.is_empty() {
-            groups.push(self.nu_union_on_line(aliases, line, outputs));
+        if !parts.outputs.is_empty() {
+            groups.push(self.nu_union_on_line(aliases, line, parts.outputs));
         }
         let mut it = groups.into_iter();
         let mut bmp = it.next()?;
@@ -439,32 +447,38 @@ impl UnifiedEffectIndex {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct LineReachabilityCtx<'a, I> {
+    lines: I,
+    base: &'a RoaringBitmap,
+    co1: &'a [u32],
+    co2: &'a [u32],
+    min_matches: usize,
+    candidate_ids: &'a [u32],
+}
+
 fn collect_reachable_on_lines<'a, L: Copy>(
-    lines: impl IntoIterator<Item = L>,
-    base: &RoaringBitmap,
-    co1: &[u32],
-    co2: &[u32],
-    candidate_ids: &[u32],
+    ctx: LineReachabilityCtx<'a, impl IntoIterator<Item = L>>,
     reachable: &mut BTreeSet<u32>,
     union_fn: impl Fn(L, &[u32]) -> RoaringBitmap,
     line_bitmap_fn: impl Fn(u32, L) -> Option<&'a RoaringBitmap>,
 ) {
-    if base.is_empty() {
+    if ctx.base.is_empty() {
         return;
     }
-    let partials: Vec<(L, RoaringBitmap)> = lines
+    let min_matches = ctx.min_matches.max(1);
+    let partials: Vec<(L, RoaringBitmap)> = ctx
+        .lines
         .into_iter()
         .filter_map(|line| {
-            let mut pl = base.clone();
-            if !co1.is_empty() {
-                pl &= union_fn(line, co1);
+            let mut pl = ctx.base.clone();
+            if !ctx.co1.is_empty() {
+                pl &= union_fn(line, ctx.co1);
                 if pl.is_empty() {
                     return None;
                 }
             }
-            if !co2.is_empty() {
-                pl &= union_fn(line, co2);
+            if !ctx.co2.is_empty() {
+                pl &= union_fn(line, ctx.co2);
                 if pl.is_empty() {
                     return None;
                 }
@@ -472,18 +486,42 @@ fn collect_reachable_on_lines<'a, L: Copy>(
             Some((line, pl))
         })
         .collect();
-    if partials.is_empty() {
+    if partials.len() < min_matches {
         return;
     }
-    for &id in candidate_ids {
+    for &id in ctx.candidate_ids {
         if reachable.contains(&id) {
             continue;
         }
-        if partials
-            .iter()
-            .any(|(line, pl)| line_bitmap_fn(id, *line).is_some_and(|bm| !pl.is_disjoint(bm)))
-        {
-            reachable.insert(id);
+        if min_matches <= 1 {
+            if partials
+                .iter()
+                .any(|(line, pl)| line_bitmap_fn(id, *line).is_some_and(|bm| !pl.is_disjoint(bm)))
+            {
+                reachable.insert(id);
+            }
+            continue;
+        }
+
+        // Track cards matching on >= k distinct lines (`1..=min_matches`) when `matchCount > 1`.
+        let mut at_least = vec![RoaringBitmap::new(); min_matches + 1];
+        for (line, pl) in &partials {
+            let Some(bm) = line_bitmap_fn(id, *line) else {
+                continue;
+            };
+            let hit = pl & bm;
+            if hit.is_empty() {
+                continue;
+            }
+            for k in (2..=min_matches).rev() {
+                let next = &at_least[k - 1] & &hit;
+                at_least[k] |= next;
+            }
+            at_least[1] |= hit;
+            if !at_least[min_matches].is_empty() {
+                reachable.insert(id);
+                break;
+            }
         }
     }
 }

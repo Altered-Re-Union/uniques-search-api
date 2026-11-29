@@ -273,10 +273,61 @@ impl NonUniqueQueryIndex {
         ref_matches || col_matches
     }
 
-    fn all_prints(&self) -> RoaringBitmap {
+    pub fn all_prints(&self) -> RoaringBitmap {
         let mut out = RoaringBitmap::new();
         out.insert_range(0..self.total());
         out
+    }
+
+    /// Derive distinct card types per raw non-unique `idGd` directly from loaded bitmaps so
+    /// prebuilt indexes without persisted `card_types` still report exact card types.
+    pub fn derive_card_types_by_idgd(&self) -> BTreeMap<u32, Vec<String>> {
+        let mut nu_card_types = BTreeMap::new();
+        if self.card_type.is_empty() {
+            return nu_card_types;
+        }
+        for (&raw_id, id_bmp) in &self.id_gd_whole {
+            let types: Vec<String> = self
+                .card_type
+                .iter()
+                .filter(|(_, ct_bmp)| !id_bmp.is_disjoint(ct_bmp))
+                .map(|(ct, _)| ct.clone())
+                .collect();
+            if !types.is_empty() {
+                nu_card_types.insert(raw_id, types);
+            }
+        }
+        nu_card_types
+    }
+
+    /// Resolve a set reference or display code (`CORE`, `BTG`, etc.) to a bitmap of prints.
+    pub fn set_bitmap_for_code(&self, code: &str) -> RoaringBitmap {
+        let upper = code.to_ascii_uppercase();
+        if let Some(bmp) = self.set.get(code).or_else(|| self.set.get(upper.as_str())) {
+            return bmp.clone();
+        }
+        let mut combined = RoaringBitmap::new();
+        let mut matched_set_bitmap = false;
+        for set_ref in index_core::set_code::references_for_display_code(&upper) {
+            if let Some(bmp) = self.set.get(set_ref) {
+                combined |= bmp;
+                matched_set_bitmap = true;
+            }
+        }
+        if !matched_set_bitmap {
+            // Fallback scan of print metadata when display code aliases are outside KNOWN_SETS.
+            for (idx, meta) in self.prints.iter().enumerate() {
+                if meta.set.eq_ignore_ascii_case(&upper)
+                    || meta
+                        .set_code
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&upper))
+                {
+                    combined.insert(idx as u32);
+                }
+            }
+        }
+        combined
     }
 
     fn bitmap_where(&self, mut pred: impl FnMut(usize) -> bool) -> RoaringBitmap {
@@ -435,7 +486,7 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
                 }
             }
         }
-        if entry.has_ec {
+        if entry.is_echo {
             let rel = format!("nonunique/id_gd/{}_ec.roar", entry.id_gd);
             if storage.has_file(&rel) {
                 let bmp = read_roar(storage, &rel)?;

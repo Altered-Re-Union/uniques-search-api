@@ -1,17 +1,45 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use index_core::card::LocaleText;
-use index_core::effect_text::{is_pure_reminder_text, strip_trailing_reminder};
-use index_core::idgd_catalog::{IdGdCatalog, IdGdCatalogEntry};
-use index_core::nonunique::NonUniqueIdGdEntry;
 use anyhow::Context;
 use axum::body::Bytes;
+use index_core::effect_text::{
+    is_pure_reminder_translations, strip_trailing_reminder, EffectElementType, TranslationText,
+};
+use index_core::idgd_catalog::{IdGdCatalog, IdGdCatalogEntry};
+use index_core::nonunique::NonUniqueIdGdEntry;
 
 use super::models::{EffectPartWithRegion, EffectsListResponse};
 
 /// Build the effects list from `idgd_catalog.json` entries (uniques only).
 pub fn build_effects_list(catalog: &IdGdCatalog) -> EffectsListResponse {
     build_unified_effects_list(catalog, None, None)
+}
+
+/// Build the effects list containing only fragments present in `nonunique/idgd_catalog.json`
+/// (canonicalized through `unique_catalog`'s alias map).
+pub fn build_nonunique_effects_list(
+    unique_catalog: &IdGdCatalog,
+    nonunique_entries: &[NonUniqueIdGdEntry],
+    nu_card_types_by_raw_id: Option<&BTreeMap<u32, Vec<String>>>,
+) -> EffectsListResponse {
+    let mut triggers: BTreeMap<u32, EffectPartWithRegion> = BTreeMap::new();
+    let mut conditions: BTreeMap<u32, EffectPartWithRegion> = BTreeMap::new();
+    let mut output: BTreeMap<u32, EffectPartWithRegion> = BTreeMap::new();
+
+    merge_nonunique_entries(
+        unique_catalog,
+        nonunique_entries,
+        nu_card_types_by_raw_id,
+        &mut triggers,
+        &mut conditions,
+        &mut output,
+    );
+
+    EffectsListResponse {
+        triggers: triggers.into_values().collect(),
+        conditions: conditions.into_values().collect(),
+        output: output.into_values().collect(),
+    }
 }
 
 /// Build the unified effects list merging unique `idgd_catalog.json` with optional non-unique
@@ -33,69 +61,96 @@ pub fn build_unified_effects_list(
         if is_pure_reminder_translations(&entry.translations) {
             continue;
         }
-        let target = match entry.element_type.as_str() {
-            "TRIGGER" => &mut triggers,
-            "CONDITION" => &mut conditions,
-            "OUTPUT" => &mut output,
-            _ => continue,
+        let Some(kind) = EffectElementType::parse(&entry.element_type) else {
+            continue;
         };
-        target.insert(entry.id_gd, effect_part_with_region(entry));
+        let target = bucket_mut(kind, &mut triggers, &mut conditions, &mut output);
+        target.insert(entry.id_gd, effect_part_with_region(entry, kind));
     }
 
     if let Some(nu_entries) = nonunique_entries {
-        let aliases = index_core::idgd_collapse::IdGdAliasMap::from_catalog(unique_catalog);
-        for entry in nu_entries {
-            if is_pure_reminder_translations(&entry.translations) {
-                continue;
-            }
-            let canon_id = aliases.resolve(entry.id_gd);
-            let target = match entry.element_type.as_str() {
-                "TRIGGER" => &mut triggers,
-                "CONDITION" => &mut conditions,
-                "OUTPUT" => &mut output,
-                _ => continue,
-            };
-            let entry_types: Vec<String> = if !entry.card_types.is_empty() {
-                entry.card_types.clone()
-            } else if let Some(derived) = nu_card_types_by_raw_id.and_then(|m| m.get(&entry.id_gd)) {
-                derived.clone()
-            } else {
-                Vec::new()
-            };
-            let entry_spell_only = if !entry.card_types.is_empty() || entry.spell_only {
-                entry.spell_only
-            } else {
-                entry_types.len() == 1 && entry_types[0] == "SPELL"
-            };
-            if let Some(existing) = target.get_mut(&canon_id) {
-                existing.is_main |= entry.is_main;
-                existing.is_echo |= entry.is_echo;
-                existing.spell_only &= entry_spell_only;
-                merge_card_types(&mut existing.card_types, &entry_types);
-            } else {
-                let mut card_types = Vec::new();
-                merge_card_types(&mut card_types, &entry_types);
-                let translations = clean_plain_translations(&entry.translations, &entry.element_type);
-                target.insert(
-                    canon_id,
-                    EffectPartWithRegion {
-                        id_gd: canon_id,
-                        text: translations,
-                        is_echo: entry.is_echo,
-                        is_main: entry.is_main,
-                        duplicated_id_gd: Vec::new(),
-                        spell_only: entry_spell_only,
-                        card_types,
-                    },
-                );
-            }
-        }
+        merge_nonunique_entries(
+            unique_catalog,
+            nu_entries,
+            nu_card_types_by_raw_id,
+            &mut triggers,
+            &mut conditions,
+            &mut output,
+        );
     }
 
     EffectsListResponse {
         triggers: triggers.into_values().collect(),
         conditions: conditions.into_values().collect(),
         output: output.into_values().collect(),
+    }
+}
+
+fn bucket_mut<'a>(
+    kind: EffectElementType,
+    triggers: &'a mut BTreeMap<u32, EffectPartWithRegion>,
+    conditions: &'a mut BTreeMap<u32, EffectPartWithRegion>,
+    output: &'a mut BTreeMap<u32, EffectPartWithRegion>,
+) -> &'a mut BTreeMap<u32, EffectPartWithRegion> {
+    match kind {
+        EffectElementType::Trigger => triggers,
+        EffectElementType::Condition => conditions,
+        EffectElementType::Output => output,
+    }
+}
+
+fn merge_nonunique_entries(
+    unique_catalog: &IdGdCatalog,
+    nu_entries: &[NonUniqueIdGdEntry],
+    nu_card_types_by_raw_id: Option<&BTreeMap<u32, Vec<String>>>,
+    triggers: &mut BTreeMap<u32, EffectPartWithRegion>,
+    conditions: &mut BTreeMap<u32, EffectPartWithRegion>,
+    output: &mut BTreeMap<u32, EffectPartWithRegion>,
+) {
+    let aliases = index_core::idgd_collapse::IdGdAliasMap::from_catalog(unique_catalog);
+    for entry in nu_entries {
+        if is_pure_reminder_translations(&entry.translations) {
+            continue;
+        }
+        let Some(kind) = EffectElementType::parse(&entry.element_type) else {
+            continue;
+        };
+        let canon_id = aliases.resolve(entry.id_gd);
+        let target = bucket_mut(kind, triggers, conditions, output);
+        let entry_types: Vec<String> = if !entry.card_types.is_empty() {
+            entry.card_types.clone()
+        } else if let Some(derived) = nu_card_types_by_raw_id.and_then(|m| m.get(&entry.id_gd)) {
+            derived.clone()
+        } else {
+            Vec::new()
+        };
+        let entry_spell_only = if !entry.card_types.is_empty() || entry.spell_only {
+            entry.spell_only
+        } else {
+            entry_types.len() == 1 && entry_types[0] == "SPELL"
+        };
+        if let Some(existing) = target.get_mut(&canon_id) {
+            existing.is_main |= entry.is_main;
+            existing.is_echo |= entry.is_echo;
+            existing.spell_only &= entry_spell_only;
+            merge_card_types(&mut existing.card_types, &entry_types);
+        } else {
+            let mut card_types = Vec::new();
+            merge_card_types(&mut card_types, &entry_types);
+            let translations = clean_translations(&entry.translations, kind);
+            target.insert(
+                canon_id,
+                EffectPartWithRegion {
+                    id_gd: canon_id,
+                    text: translations,
+                    is_echo: entry.is_echo,
+                    is_main: entry.is_main,
+                    duplicated_id_gd: Vec::new(),
+                    spell_only: entry_spell_only,
+                    card_types,
+                },
+            );
+        }
     }
 }
 
@@ -118,39 +173,15 @@ pub fn serialize_effects_list(response: &EffectsListResponse) -> anyhow::Result<
     Ok(Bytes::from(bytes))
 }
 
-pub(crate) trait TranslationText {
-    fn as_str(&self) -> &str;
-}
-
-impl TranslationText for String {
-    fn as_str(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl TranslationText for LocaleText {
-    fn as_str(&self) -> &str {
-        self.text.as_str()
-    }
-}
-
-pub(crate) fn is_pure_reminder_translations<T: TranslationText>(
-    translations: &BTreeMap<String, T>,
-) -> bool {
-    translations
-        .get("en_US")
-        .is_some_and(|t| is_pure_reminder_text(t.as_str()))
-}
-
 fn clean_translations<T: TranslationText>(
     translations: &BTreeMap<String, T>,
-    element_type: &str,
+    kind: EffectElementType,
 ) -> BTreeMap<String, String> {
     translations
         .iter()
         .map(|(locale, t)| {
             let text = t.as_str();
-            let cleaned = if element_type == "OUTPUT" {
+            let cleaned = if kind == EffectElementType::Output {
                 strip_trailing_reminder(text)
             } else {
                 text.trim()
@@ -160,17 +191,13 @@ fn clean_translations<T: TranslationText>(
         .collect()
 }
 
-fn clean_plain_translations(
-    translations: &BTreeMap<String, String>,
-    element_type: &str,
-) -> BTreeMap<String, String> {
-    clean_translations(translations, element_type)
-}
-
-fn effect_part_with_region(entry: &IdGdCatalogEntry) -> EffectPartWithRegion {
+fn effect_part_with_region(
+    entry: &IdGdCatalogEntry,
+    kind: EffectElementType,
+) -> EffectPartWithRegion {
     EffectPartWithRegion {
         id_gd: entry.id_gd,
-        text: clean_translations(&entry.translations, &entry.element_type),
+        text: clean_translations(&entry.translations, kind),
         is_echo: entry.is_echo,
         is_main: entry.is_main,
         duplicated_id_gd: entry.duplicated_id_gd.clone(),
@@ -183,6 +210,7 @@ fn effect_part_with_region(entry: &IdGdCatalogEntry) -> EffectPartWithRegion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use index_core::card::LocaleText;
     use index_core::idgd_catalog::IdGdCatalogEntry;
 
     fn locale_text(locale: &str, text: &str) -> LocaleText {
@@ -275,7 +303,6 @@ mod tests {
                 is_main: true,
                 is_echo: false,
                 main_lines: vec![1],
-                has_ec: false,
                 spell_only: true,
                 card_types: vec!["SPELL".to_string()],
             },
@@ -286,7 +313,6 @@ mod tests {
                 is_main: true,
                 is_echo: false,
                 main_lines: vec![1],
-                has_ec: false,
                 spell_only: true,
                 card_types: Vec::new(), // simulates prebuilt index lacking persisted card_types
             },
@@ -297,7 +323,6 @@ mod tests {
                 is_main: true,
                 is_echo: false,
                 main_lines: vec![1],
-                has_ec: false,
                 spell_only: false,
                 card_types: Vec::new(),
             },
@@ -339,7 +364,6 @@ mod tests {
                 is_main: false,
                 is_echo: true,
                 main_lines: Vec::new(),
-                has_ec: true,
                 spell_only: false,
                 card_types: Vec::new(),
             },
@@ -350,7 +374,6 @@ mod tests {
                 is_main: true,
                 is_echo: false,
                 main_lines: vec![1],
-                has_ec: false,
                 spell_only: false, // legacy prebuilt catalog missing spell_only + card_types
                 card_types: Vec::new(),
             },
