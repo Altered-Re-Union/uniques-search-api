@@ -1,80 +1,62 @@
 # `ALL_SETS` index format specification
 
-This document specifies the on-disk format written by the `cli-indexer` tool for a **merged “all sets” index** (commonly named `ALL_SETS`), so an external project can load and query the index without depending on this repository.
+This document specifies the on-disk format written by `cli-indexer` for a **merged “all sets” hybrid index** (commonly named `ALL_SETS`), so an external project can load and query both Unique and non-Unique card data without depending on this repository.
 
-The merged index is produced by:
+The hybrid index is produced from [`CardsData`](https://github.com/Altered-Re-Union/CardsData) CSVs (or legacy Equinox Unique JSON):
 
-```text
-cli-indexer build --root "..\path\to\equinox-cards\cards-unique-CORE" --set CORE --out ./build/sets_index
-cli-indexer build --root "..\path\to\equinox-cards\cards-unique-COREKS" --set COREKS --out ./build/sets_index
+```bash
+# Unique sets (from CardsData CSVs; or omit `--source cardsdata` for Equinox JSON)
+cli-indexer build --source cardsdata --root ../CardsData --set COREKS --out ./build/sets_index
+cli-indexer build --source cardsdata --root ../CardsData --set CORE   --out ./build/sets_index
 ...
 cli-indexer merge --index-dir ./build/sets_index --sets COREKS,CORE,... --out ./build/full_index/ALL_SETS
+
+# Non-unique sets (co-located under ALL_SETS/nonunique/ + shared families.json & artist_credits.json)
+cli-indexer build-nonunique --root ../CardsData --set CORE,COREKS,ALIZE,... --out ./build/full_index/ALL_SETS
 ```
 
-The **merged set name** is the final path component of `--out` (e.g. `ALL_SETS`). All files described below are written **directly under that folder**.
+The **merged set name** is the final path component of `--out` (e.g. `ALL_SETS`). Unique artifacts and shared catalogs sit directly under `ALL_SETS/`; non-unique artifacts sit under `ALL_SETS/nonunique/`. When packaged as `full_index.tar.zst`, archive entries use paths relative to `ALL_SETS/`.
 
 ---
 
 ## Core concepts
 
-### Card universe and `card_index`
+### Two complementary bit spaces (`card_index` vs `print_index`)
 
-All bitmap-based indexes in this folder operate over one shared global integer space:
+1. **Unique bit space (`ALL_SETS/`, `card_index`)**:
+   - **`card_index`**: zero-based `u32` (`0 <= card_index < catalog.total_bit_span`) used in root Roaring bitmaps and 32-byte `cards.bin`.
+   - Grouped by positional **family** (`family_id = "{faction}_{family_number}"`, e.g. `AX_04`), aligned on `UniqueID`:
+     ```text
+     card_index = family.start_bit + (UniqueID - 1)
+     ```
+   - Each family span has length `max_unique_id`. Missing `UniqueID`s within `1..=max_unique_id` are **padding**: no bitmap contains those bits, and their 32-byte `cards.bin` rows are **all zero bytes**.
+2. **Non-unique bit space (`ALL_SETS/nonunique/`, `print_index`)**:
+   - **`print_index`**: zero-based `u32` (`0 <= print_index < nonunique_catalog.references.len()`) over a flat list of non-unique prints sorted by `(card_family_id, reference)` with **no padding**.
 
-- **`card_index`**: a zero-based `u32` used as the bit position in Roaring bitmaps.
-- For the merged index, `card_index` spans **all cards from all source sets** (with set overlap handled as described in “Merge ordering” below).
+### Unique merge ordering (why decode needs `source_set`)
 
-The valid range is:
+The merged unique index interleaves cards to keep shared families adjacent:
 
-```text
-0 <= card_index < catalog.total_bit_span
-```
-
-### Families, UniqueID alignment, and padding
-
-Cards are grouped by **family**, defined by `family_id = "{faction}_{family_number}"` (e.g. `AX_04`).
-
-Within a family, `card_index` is aligned with `UniqueID`:
-
-```text
-card_index = family.start_bit + (UniqueID - 1)
-```
-
-Each family occupies a contiguous span of size `max_unique_id`. If some UniqueIDs are missing on disk, their slot is considered **padding**:
-
-- No bitmap should contain those bits.
-- `cards.bin` rows for those bits are **all zero bytes**.
-
-### Merge ordering (why decode needs `source_set`)
-
-The merged index interleaves cards to keep shared families adjacent.
-
-- Source indexes are provided in a precedence list `--sets SET_A,SET_B,...`.
-- Sets are grouped into **overlap groups**: consecutive sets belong to the same group if they share at least one `family_id` with any earlier set in the group.
-- For a single-set group, the entire set is appended as a contiguous block (fast copy).
-- For a multi-set overlap group, ordering is:
-
-```text
-family_id (sorted by faction order, then family_number numeric)
-  then source_set (in the overlap group’s set order)
-    then UniqueID (1..=max_unique_id, padding preserved)
-```
-
-Because the same `family_id` can exist in multiple sets, the merged `catalog.json` includes an optional `source_set` per family entry, so decoding a `card_index` can produce the correct `ALT_<SET>_...` reference.
+- Source indexes are provided in precedence order `--sets SET_A,SET_B,...`.
+- Consecutive sets form **overlap groups** whenever they share at least one `family_id` with an earlier set in the group.
+- Single-set groups are appended as contiguous blocks; multi-set overlap groups are ordered by:
+  ```text
+  family_id (sorted by faction order, then family_number numeric)
+    then source_set (in the overlap group’s set order)
+      then UniqueID (1..=max_unique_id, padding preserved)
+  ```
+- Merged `catalog.json` stores `source_set` per `FamilyEntry` so decoding a `card_index` reconstructs the exact `ALT_<SET>_B_<faction>_<family_number>_U_<unique_id>` reference.
 
 ---
 
-## Directory layout (merged index)
+## Directory layout (merged hybrid index)
 
 ```text
 ALL_SETS/
   catalog.json
   manifest.json
-  cards.bin
+  cards.bin                   # 32 bytes × catalog.total_bit_span (Unique compact records)
   idgd_catalog.json
-  extra_catalog.json
-  extra/
-    <filter-id>.roar
   id_gd/
     <id_gd>.roar
     <id_gd>_m1.roar
@@ -92,38 +74,58 @@ ALL_SETS/
   factions_summary.json
   factions/
     AX.roar BR.roar LY.roar MU.roar OR.roar YZ.roar
-  families.json         # CardsData builds only
-  artist_credits.json   # CardsData builds only: printed artist credit -> searchable names
-  nonunique/            # Built via `cli-indexer build-nonunique` (optional co-located non-unique index)
+  status/                     # Sparse boolean flags (omitted per file when empty)
+    banned.roar
+    errated.roar
+    suspended.roar
+  extra_catalog.json          # Optional (created by `cli-indexer add-extra-filter`)
+  extra/
+    <filter-id>.roar
+  families.json               # CardsData builds: global CardFamilyId -> {name, card_type, subtypes}
+  artist_credits.json         # CardsData builds: printed credit -> searchable artist/studio names
+  nonunique/                  # Built via `cli-indexer build-nonunique`
     manifest.json
-    catalog.json
-    cards.bin
-    prints.json
-    card_types.json
-    effect_text.json
-    keywords.json       # Localized keyword displays (`keyword_ref -> locale -> display_text`)
-    idgd_catalog.json   # Structured positive `idGd` catalog (`entries[]` with `spell_only`, `card_types`, `main_lines`)
+    catalog.json              # { set, references: [print_index -> reference] }
+    cards.bin                 # 9 bytes × card_count (`CompactNonUniqueFields`)
+    prints.json               # `NonUniquePrintMeta[]` parallel to `catalog.json`
+    card_types.json           # `{ card_type_ref: { locale: name } }`
+    effect_text.json          # `[{ locale: expanded_text }]` parallel to `catalog.json`
+    keywords.json             # `{ keyword_ref: { locale: display_text } }`
+    idgd_catalog.json         # `{ entries: NonUniqueIdGdEntry[] }`
     id_gd/
       <id_gd>.roar
       <id_gd>_m1.roar .. <id_gd>_mN.roar
       <id_gd>_ec.roar
-    factions/ rarity/ product/ set/ type/ subtype/ family/ keywords/ stats/ status/ cost_relations/
+    serialized.roar           # Sparse (omitted when empty)
+    has_no_effect.roar        # Sparse (omitted when empty)
+    status/
+      banned.roar  errated.roar  suspended.roar
+    cost_relations/
+      equal.roar  main_higher.roar  recall_higher.roar
+    factions/                 # Fixed code space (no `_index.json`)
+      AX.roar BR.roar LY.roar MU.roar OR.roar YZ.roar NE.roar
+    rarity/                   # Fixed code space (no `_index.json`)
+      C.roar R.roar E.roar U.roar
+    product/                  # Fixed code space (no `_index.json`)
+      B.roar A.roar P.roar
+    stats/                    # 00..15 buckets per field (blank stats excluded from 00.roar)
+      main_cost/  recall_cost/  mountain_power/  ocean_power/  forest_power/
+    set/                      # Open-ended (`_index.json` + `<SET>.roar`)
+    type/                     # Open-ended (`_index.json` + `<CARD_TYPE>.roar`)
+    subtype/                  # Open-ended (`_index.json` + `<SUBTYPE>.roar`)
+    family/                   # Open-ended (`_index.json` + `<CARD_FAMILY_ID>.roar`)
+    keywords/                 # Open-ended (`_index.json` + `<KEYWORD>.roar`)
 ```
 
-`artist_credits.json` is described in [`api-spec.md`](api-spec.md#get-apiv2artists) (optional: an
-index without it still loads).
-
-All `.roar` files are **serialized Roaring bitmaps**.
+All `.roar` files are **serialized Roaring bitmaps** (`roaring::RoaringBitmap::serialize_into`).
 
 ---
 
-## `catalog.json`
+## `catalog.json` (Unique catalog)
 
 ### Purpose
 
-`catalog.json` defines the global `card_index` space and provides the mapping:
-
-- `card_index` → `(family_id, UniqueID, reference)`
+`catalog.json` defines the global unique `card_index` space, maps `card_index <-> (family_id, UniqueID, reference)`, and stores per-family display and cross-reference metadata.
 
 ### JSON schema
 
@@ -140,51 +142,73 @@ All `.roar` files are **serialized Roaring bitmaps**.
       "source_set": "COREKS",
       "max_unique_id": 5800,
       "card_count": 5798,
-      "first_reference": "ALT_COREKS_B_AX_04_U_1"
+      "first_reference": "ALT_COREKS_B_AX_04_U_1",
+      "name": {
+        "de_DE": "Ogun",
+        "en_US": "Ogun",
+        "es_ES": "Ogun",
+        "fr_FR": "Ogun",
+        "it_IT": "Ogun"
+      },
+      "artist": "Edward Cheekokseang",
+      "card_sub_types": [
+        {
+          "reference": "ENGINEER",
+          "name": { "en_US": "Engineer", "fr_FR": "Ingénieur" }
+        }
+      ],
+      "set": {
+        "reference": "COREKS",
+        "name": "Beyond the Gates - KS Edition",
+        "code": "BTG"
+      },
+      "card_family_id": 12,
+      "collector_family_number": "011"
     }
   ],
-  "total_bit_span": 1234567
+  "total_bit_span": 5455928
 }
 ```
 
 ### Field definitions
 
-- **`set`** (`string`): merged set name (folder name).
-- **`faction_order`** (`string[]`): fixed order `["AX","BR","LY","MU","OR","YZ"]`.
+- **`set`** (`string`): set or merged set name (folder name).
+- **`faction_order`** (`string[]`): fixed order `["AX", "BR", "LY", "MU", "OR", "YZ"]`.
 - **`families`** (`FamilyEntry[]`): ordered by increasing `start_bit`.
 - **`total_bit_span`** (`u32`): exclusive upper bound for valid `card_index` values.
 
-`FamilyEntry`:
+`FamilyEntry` (`index-core/src/catalog.rs`):
 
 - **`start_bit`** (`u32`): first `card_index` in this family span.
-- **`faction`** (`string`): two-letter faction code.
-- **`family_number`** (`string`): two-digit family number (e.g. `"04"`).
+- **`faction`** (`string`): two-letter nominal family faction code.
+- **`family_number`** (`string`): two-digit family number within the faction (e.g. `"04"`).
 - **`family_id`** (`string`): `"{faction}_{family_number}"`.
-- **`source_set`** (`string`, optional): present for merged indexes; absent for single-set indexes.
-- **`max_unique_id`** (`u32`): size of this family span in the bitspace.
-- **`card_count`** (`u32`): number of actual card files indexed (≤ `max_unique_id` when gaps exist).
-- **`first_reference`** (`string`): convenience string; should equal `ALT_<set>_B_<faction>_<family_number>_U_1`.
+- **`source_set`** (`string`, optional): present on merged indexes; omitted on single-set indexes.
+- **`max_unique_id`** (`u32`): bit-span length reserved for this family.
+- **`card_count`** (`u32`): number of actual cards indexed in this span (`<= max_unique_id` when gaps exist).
+- **`first_reference`** (`string`): `ALT_<set>_B_<faction>_<family_number>_U_1`.
+- **`name`** (`BTreeMap<String, String>`): localized card title by locale (`en_US`, `fr_FR`, `de_DE`, `es_ES`, `it_IT`).
+- **`artist`** (`string`): printed artist credit (`""` if absent).
+- **`card_sub_types`** (`FamilyCardSubType[]`): array of `{ "reference": string, "name": { "<locale>": string } }`.
+- **`set`** (`FamilySet`): `{ "reference": string, "name": string, "code"?: string }` (`code` is the short collector prefix such as `"BTG"`, omitted when unknown).
+- **`card_family_id`** (`i64`, optional, omitted when `None`): canonical `CardFamilyId` from `CardsData`, linking unique spans to `families.json` and `nonunique/family/`. Absent on `--source json` builds.
+- **`collector_family_number`** (`string`, optional, omitted when `None`): family-invariant middle segment of `collectorNumberFormatted` (e.g. `"011"` from `"BTG-011-U-5"`), combined with `set.code` and `UniqueID` to reconstruct `"{code}-{collector_family_number}-U-{unique_id}"`.
 
 ### Decoding algorithm
 
 To decode a Reference ID from a `card_index`:
 
-1. Find the last family entry where `start_bit <= card_index`.
+1. Find the last `FamilyEntry` where `start_bit <= card_index`.
 2. Compute `unique_id = card_index - start_bit + 1`.
-3. Error if `unique_id > max_unique_id` (padding region).
-4. Determine set code:
-   - `set_code = family.source_set` if present
-   - otherwise `set_code = catalog.set`
-5. Construct reference:
-
-```text
-ALT_{set_code}_B_{faction}_{family_number}_U_{unique_id}
-```
+3. Error if `unique_id > max_unique_id` (or if the `cards.bin` row is all zeros — padding slot).
+4. Set `set_code = family.source_set.as_deref().unwrap_or(&catalog.set)`.
+5. Format `ALT_{set_code}_B_{faction}_{family_number}_U_{unique_id}`.
 
 ### Rust example: load + decode
 
 ```rust
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -194,6 +218,20 @@ struct Catalog {
     faction_order: Vec<String>,
     families: Vec<FamilyEntry>,
     total_bit_span: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct FamilySet {
+    reference: String,
+    name: String,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FamilyCardSubType {
+    reference: String,
+    name: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,6 +245,14 @@ struct FamilyEntry {
     max_unique_id: u32,
     card_count: u32,
     first_reference: String,
+    name: BTreeMap<String, String>,
+    artist: String,
+    card_sub_types: Vec<FamilyCardSubType>,
+    set: FamilySet,
+    #[serde(default)]
+    card_family_id: Option<i64>,
+    #[serde(default)]
+    collector_family_number: Option<String>,
 }
 
 fn load_catalog(path: &Path) -> anyhow::Result<Catalog> {
@@ -240,15 +286,11 @@ fn decode_reference(catalog: &Catalog, card_index: u32) -> anyhow::Result<String
 
 ---
 
-## `cards.bin`
+## `cards.bin` (Unique 32-byte records)
 
-### Purpose
+### Purpose & file size
 
-`cards.bin` is a fixed-width row store keyed by `card_index`. It stores small numeric stats and compact effect IDs (idGd) extracted from card JSON.
-
-### File size
-
-The file contains exactly `catalog.total_bit_span` records. Each record is 32 bytes:
+`ALL_SETS/cards.bin` is a fixed-width row store keyed by `card_index`, storing playable faction, numeric stats, and compact `idGd` ability slots:
 
 ```text
 len(cards.bin) == catalog.total_bit_span * 32
@@ -256,162 +298,54 @@ len(cards.bin) == catalog.total_bit_span * 32
 
 ### Record layout (32 bytes)
 
-All integers are unsigned. `u16` fields are **little-endian**.
+All integers are unsigned; `u16` fields are **little-endian**.
 
 Header (6 bytes):
 
 ```text
 offset  size  name            type   notes
-0       1     faction_code    u8     0=unknown, 1..6 = AX..YZ
-1       1     main_cost       u8     0..15
-2       1     recall_cost     u8     0..15
-3       1     mountain_power  u8     0..15
-4       1     ocean_power     u8     0..15
-5       1     forest_power    u8     0..15
+0       1     faction_code    u8     0=unknown/padding, 1..=6 = AX, BR, LY, MU, OR, YZ
+1       1     main_cost       u8     0..=15
+2       1     recall_cost     u8     0..=15
+3       1     mountain_power  u8     0..=15
+4       1     ocean_power     u8     0..=15
+5       1     forest_power    u8     0..=15
 ```
 
-Effect idGd slots (24 bytes, 12×`u16` LE):
+Effect `idGd` slots (24 bytes, 12 × `u16` LE, `0` = empty):
 
 ```text
-idx  meaning
-0    MAIN_EFFECT group 0: TRIGGER
-1    MAIN_EFFECT group 0: CONDITION
-2    MAIN_EFFECT group 0: OUTPUT
-3    MAIN_EFFECT group 1: TRIGGER
-4    MAIN_EFFECT group 1: CONDITION
-5    MAIN_EFFECT group 1: OUTPUT
-6    MAIN_EFFECT group 2: TRIGGER
-7    MAIN_EFFECT group 2: CONDITION
-8    MAIN_EFFECT group 2: OUTPUT
-9    ECHO_EFFECT: TRIGGER
-10   ECHO_EFFECT: CONDITION
-11   ECHO_EFFECT: OUTPUT
+idx  offset  meaning
+0    6       MAIN_EFFECT group 0: TRIGGER
+1    8       MAIN_EFFECT group 0: CONDITION
+2    10      MAIN_EFFECT group 0: OUTPUT
+3    12      MAIN_EFFECT group 1: TRIGGER
+4    14      MAIN_EFFECT group 1: CONDITION
+5    16      MAIN_EFFECT group 1: OUTPUT
+6    18      MAIN_EFFECT group 2: TRIGGER
+7    20      MAIN_EFFECT group 2: CONDITION
+8    22      MAIN_EFFECT group 2: OUTPUT
+9    24      ECHO_EFFECT: TRIGGER
+10   26      ECHO_EFFECT: CONDITION
+11   28      ECHO_EFFECT: OUTPUT
+-    30      reserved (2 bytes, always 0)
 ```
 
-Offsets:
-
-```text
-offset  size  field
-6       2     id_gd[0]  (u16 LE)
-8       2     id_gd[1]
-...
-28      2     id_gd[11]
-30      2     reserved (currently always 0)
-```
-
-### All-zero rows
-
-Rows corresponding to padding slots (missing UniqueIDs) are **all 0 bytes**. A consumer can treat such rows as “no card present”.
-
-### Rust example: mmap and read rows
-
-```rust
-use memmap2::Mmap;
-use std::fs::File;
-use std::path::Path;
-
-const RECORD_SIZE: usize = 32;
-
-struct CardRow<'a> {
-    buf: &'a [u8; RECORD_SIZE],
-}
-
-impl<'a> CardRow<'a> {
-    fn from_slice(data: &'a [u8], card_index: u32) -> Option<Self> {
-        let off = card_index as usize * RECORD_SIZE;
-        let slice = data.get(off..off + RECORD_SIZE)?;
-        let buf: &[u8; RECORD_SIZE] = slice.try_into().ok()?;
-        Some(Self { buf })
-    }
-
-    fn faction_code(&self) -> u8 { self.buf[0] }
-    fn main_cost(&self) -> u8 { self.buf[1] }
-    fn recall_cost(&self) -> u8 { self.buf[2] }
-    fn mountain_power(&self) -> u8 { self.buf[3] }
-    fn ocean_power(&self) -> u8 { self.buf[4] }
-    fn forest_power(&self) -> u8 { self.buf[5] }
-
-    fn id_gd(&self, idx: usize) -> u16 {
-        let base = 6 + idx * 2;
-        u16::from_le_bytes([self.buf[base], self.buf[base + 1]])
-    }
-
-    fn is_all_zero(&self) -> bool {
-        self.buf.iter().all(|&b| b == 0)
-    }
-}
-
-fn open_cards_bin(path: &Path) -> anyhow::Result<Mmap> {
-    let f = File::open(path)?;
-    Ok(unsafe { Mmap::map(&f)? })
-}
-```
+Rows corresponding to padding slots (missing `UniqueID`s) are **all 0 bytes** (`faction_code == 0`).
 
 ---
 
-## `id_gd/` bitmaps (`*.roar`)
+## `id_gd/` bitmaps and `idgd_catalog.json`
 
-### Purpose
-
-For each `idGd` value present in the merged index, the indexer writes one or more Roaring bitmaps under `id_gd/`:
+### `id_gd/*.roar`
 
 | File | Meaning |
-|------|---------|
-| `{id_gd}.roar` | **Whole-card** index: set bit if the card contains this `idGd` anywhere in its effect text (any line, main or echo). |
-| `{id_gd}_m1.roar` … `{id_gd}_m3.roar` | **Per-line** index for `MAIN_EFFECT` groups 1..3: set bit only if `idGd` appears on that specific effect line. |
-| `{id_gd}_ec.roar` | **Per-line** index for `ECHO_EFFECT`: set bit only if `idGd` appears on the echo line. |
+| --- | --- |
+| `{id_gd}.roar` | **Whole-card** bitmap: set bit if the unique card contains `id_gd` on any effect line. |
+| `{id_gd}_m1.roar` .. `{id_gd}_m3.roar` | **Per-line** bitmaps for `MAIN_EFFECT` lines 1..3 (omitted when empty). |
+| `{id_gd}_ec.roar` | **Per-line** bitmap for `ECHO_EFFECT` (omitted when empty). |
 
-`cli-indexer query` uses per-line files by default (same-line matching). Pass `--whole-card` to use only `{id_gd}.roar`.
-
-### File naming
-
-- **Whole-card path**: `id_gd/{id_gd}.roar`
-- **Per-line paths**: `id_gd/{id_gd}_m1.roar`, `{id_gd}_m2.roar`, `{id_gd}_m3.roar`, `{id_gd}_ec.roar`
-- **`id_gd` type**: decimal `u32` in the filename
-
-Per-line files are omitted when empty (not written to disk).
-
-### Serialization format
-
-Files contain `RoaringBitmap` serialized using the Rust `roaring` crate’s binary format (`serialize_into` / `deserialize_from`).
-
-The easiest way for a Rust consumer to read it is to use the same crate: [roaring-rs (GitHub)](https://github.com/RoaringBitmap/roaring-rs)
-
-### Rust example: load bitmap and iterate card indexes
-
-```rust
-use roaring::RoaringBitmap;
-use std::fs;
-use std::path::Path;
-
-fn load_roar(path: &Path) -> anyhow::Result<RoaringBitmap> {
-    let bytes = fs::read(path)?;
-    Ok(RoaringBitmap::deserialize_from(&bytes[..])?)
-}
-
-fn example_iter(index_root: &Path, id_gd: u32) -> anyhow::Result<()> {
-    let bmp = load_roar(&index_root.join("id_gd").join(format!("{id_gd}.roar")))?;
-    for card_index in bmp.iter().take(10) {
-        println!("card_index={card_index}");
-    }
-    Ok(())
-}
-```
-
----
-
-## `idgd_catalog.json`
-
-### Purpose
-
-`idgd_catalog.json` is an inventory of all `idGd` values present in the merged index, including:
-
-- the whole-card bitmap filename and size,
-- optional per-line bitmap metadata (`m1`, `m2`, `m3`, `ec`),
-- whether the idGd is main-effect or echo-effect scoped (`is_echo`),
-- `element_type` and translated text for query/display.
-
-### JSON schema
+### `idgd_catalog.json` schema
 
 ```json
 {
@@ -423,7 +357,6 @@ fn example_iter(index_root: &Path, id_gd: u32) -> anyhow::Result<()> {
       "bitmap_bytes": 9876,
       "bitmap_file": "191.roar",
       "element_type": "CONDITION",
-      "is_echo": false,
       "translations": {
         "en_US": { "locale": "en_US", "text": "..." },
         "fr_FR": { "locale": "fr_FR", "text": "..." }
@@ -433,48 +366,32 @@ fn example_iter(index_root: &Path, id_gd: u32) -> anyhow::Result<()> {
         "bitmap_bytes": 4500,
         "bitmap_file": "191_m1.roar"
       },
-      "m2": {
-        "card_count": 1200,
-        "bitmap_bytes": 900,
-        "bitmap_file": "191_m2.roar"
-      }
+      "is_main": true,
+      "is_echo": false,
+      "duplicated_id_gd": [412]
     }
   ]
 }
 ```
 
-Nested keys `m1`, `m2`, `m3`, `ec` are omitted when the corresponding per-line bitmap was not written.
+`IdGdCatalogEntry` (`index-core/src/idgd_catalog.rs`):
 
-### Field definitions
+- **`id_gd`** (`u32`): canonical `idGd` identifier.
+- **`card_count`** (`u64`): cardinality of `id_gd/<id_gd>.roar`.
+- **`bitmap_bytes`** (`u64`): byte size of `id_gd/<id_gd>.roar`.
+- **`bitmap_file`** (`string`): filename relative to `id_gd/` (e.g. `"191.roar"`).
+- **`element_type`** (`string`): `"TRIGGER"`, `"CONDITION"`, or `"OUTPUT"`.
+- **`translations`** (`BTreeMap<String, LocaleText>`): locale key -> `{ "locale": string, "text": string }`.
+- **`m1`**, **`m2`**, **`m3`**, **`ec`** (`BitmapMeta`, optional): `{ card_count, bitmap_bytes, bitmap_file }`, omitted when empty.
+- **`is_main`** (`bool`, defaults to `false`): `true` if this `idGd` appeared on a main effect line (`m1`..`m3`) at least once (OR-merged across collapsed aliases and sets).
+- **`is_echo`** (`bool`, defaults to `false`): `true` if this `idGd` appeared on the echo effect line (`ec`) at least once (both `is_main` and `is_echo` may be `true`).
+- **`duplicated_id_gd`** (`u32[]`, optional, omitted when empty): alias `idGd`s collapsed into this canonical `id_gd` (same `element_type` and whitespace-normalized `en_US` text, preferring NBSP-bearing raw text).
 
-- **`set`** (`string`): merged set name.
-- **`entries`** (`IdGdCatalogEntry[]`)
-
-`IdGdCatalogEntry`:
-
-- **`id_gd`** (`u32`): the idGd integer value.
-- **`card_count`** (`u64`): cardinality of the **whole-card** bitmap `{id_gd}.roar`.
-- **`bitmap_bytes`** (`u64`): byte length of `id_gd/<id_gd>.roar`.
-- **`bitmap_file`** (`string`): filename only (e.g. `"191.roar"`); relative to `id_gd/`.
-- **`element_type`** (`string`): one of `"TRIGGER"`, `"CONDITION"`, `"OUTPUT"` (used by `cli-indexer query` for bucket grouping).
-- **`is_echo`** (`boolean` or `null`):
-  - `false` — idGd appears only under **MAIN_EFFECT** lines (`m1`..`m3`).
-  - `true` — idGd appears only under **ECHO_EFFECT** (`ec`).
-  - `null` — idGd was indexed in **both** regions (data error; build logs an error).
-- **`translations`** (`object`): map of locale key → `{ "locale": string, "text": string }`.
-- **`duplicated_id_gd`** (`u32[]`, optional): non-canonical idGd values collapsed into this entry during index build/merge (same `element_type` and whitespace-normalized `en_US` text). Omitted when empty. Queries accept these ids and resolve them to the canonical `id_gd`. When duplicates differ only by whitespace, the canonical entry prefers the NBSP-bearing raw text.
-- **`m1`**, **`m2`**, **`m3`**, **`ec`** (`object`, optional): per-line bitmap metadata with:
-  - **`card_count`** (`u64`): cardinality of that line’s bitmap.
-  - **`bitmap_bytes`** (`u64`): byte length of the file.
-  - **`bitmap_file`** (`string`): e.g. `"191_m1.roar"` (relative to `id_gd/`).
-
-### Rust example: load the catalog
+### Rust example: load `idgd_catalog.json`
 
 ```rust
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
 
 #[derive(Debug, Deserialize)]
 struct IdGdCatalog {
@@ -490,112 +407,88 @@ struct BitmapMeta {
 }
 
 #[derive(Debug, Deserialize)]
+struct LocaleText {
+    locale: String,
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct IdGdCatalogEntry {
     id_gd: u32,
     card_count: u64,
     bitmap_bytes: u64,
     bitmap_file: String,
     element_type: String,
-    is_echo: Option<bool>,
     translations: BTreeMap<String, LocaleText>,
     m1: Option<BitmapMeta>,
     m2: Option<BitmapMeta>,
     m3: Option<BitmapMeta>,
     ec: Option<BitmapMeta>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LocaleText {
-    locale: String,
-    text: String,
-}
-
-fn load_idgd_catalog(path: &Path) -> anyhow::Result<IdGdCatalog> {
-    let text = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&text)?)
+    #[serde(default)]
+    is_main: bool,
+    #[serde(default)]
+    is_echo: bool,
+    #[serde(default)]
+    duplicated_id_gd: Vec<u32>,
 }
 ```
 
 ---
 
-## `stats/` and `stats_summary.json`
+## `stats/`, `factions/`, `status/`, `extra_catalog.json`, and `manifest.json`
 
-### Purpose
+### `stats/` and `stats_summary.json`
 
-The `stats/` directory contains “column indexes” for numeric stat values stored in `cards.bin`.
-
-- Each stat field has up to 16 bucket bitmaps (`00`..`15`).
-- Bucket bitmap `stats/<field>/<value>.roar` contains all `card_index` where that stat equals `value`.
-
-### Bucket file naming
-
-- `stats/main_cost/07.roar` means `main_cost == 7`
-- Value filenames are always **two digits**, `00`..`15`.
-
-### `stats_summary.json` schema
+16 bucket bitmaps (`00.roar` .. `15.roar`, omitted when empty) per stat field:
+`main_cost` (`MAIN_COST`), `recall_cost` (`RECALL_COST`), `mountain_power` (`MOUNTAIN_POWER`), `ocean_power` (`OCEAN_POWER`), `forest_power` (`FOREST_POWER`).
 
 ```json
 {
   "version": 1,
   "set": "ALL_SETS",
-  "total_cards_indexed": 123456,
+  "total_cards_indexed": 5455928,
   "fields": [
     {
       "field": "main_cost",
       "element_reference": "MAIN_COST",
-      "counts": { "0": 100, "7": 2000 },
+      "counts": { "1": 12000, "3": 450000 },
       "bitmap_dir": "stats/main_cost"
     }
   ]
 }
 ```
 
-Notes:
+### `factions/` and `factions_summary.json`
 
-- `counts` keys are JSON numbers when parsed by serde into `BTreeMap<u8, u64>`, but may appear as strings depending on parser; treat them as the integer value 0..15.
-- Only non-zero buckets are included in `counts` in practice, but consumers should handle missing entries as zero.
-
-Fields present:
-
-- `main_cost` (`MAIN_COST`)
-- `recall_cost` (`RECALL_COST`)
-- `mountain_power` (`MOUNTAIN_POWER`)
-- `ocean_power` (`OCEAN_POWER`)
-- `forest_power` (`FOREST_POWER`)
-
----
-
-## `factions/` and `factions_summary.json`
-
-### Purpose
-
-The `factions/` directory contains one bitmap per `mainFaction.reference` (derived from JSON, stored as `faction_code` in `cards.bin`):
-
-- `factions/AX.roar` contains all `card_index` where `mainFaction.reference == "AX"`, etc.
-
-Cards with unknown or missing `mainFaction.reference` appear in no faction bitmap and are counted in `unknown_count`.
-
-### `factions_summary.json` schema
+One bitmap per playable faction (`factions/{AX,BR,LY,MU,OR,YZ}.roar`, derived from `mainFaction.reference`):
 
 ```json
 {
   "version": 1,
   "set": "ALL_SETS",
-  "total_cards_indexed": 123456,
+  "total_cards_indexed": 5455928,
   "source": "mainFaction.reference",
   "factions": [
-    { "reference": "AX", "card_count": 1000, "bitmap_file": "factions/AX.roar" }
+    { "reference": "AX", "card_count": 910000, "bitmap_file": "factions/AX.roar" }
   ],
-  "unknown_count": 42,
+  "unknown_count": 0,
   "bitmap_dir": "factions"
 }
 ```
 
----
+### `status/` (`banned.roar`, `errated.roar`, `suspended.roar`)
 
-## `extra_catalog.json`
+Defined in `index-core/src/status_index.rs`. Three independent Roaring bitmaps over `card_index` representing `isBanned`, `isErrated`, and `isSuspended` (preserved across `cli-indexer merge`):
 
-Optional registry of user-defined card-list filters (see `cli-indexer add-extra-filter`).
+- `status/banned.roar`
+- `status/errated.roar`
+- `status/suspended.roar`
+
+Sparse: each `.roar` file is written only if at least one card carries that status flag; loaders treat a missing file as an empty bitmap.
+
+### `extra_catalog.json` and `extra/*.roar`
+
+Optional registry of custom reference-list filters registered via `cli-indexer add-extra-filter`:
 
 ```json
 {
@@ -614,20 +507,7 @@ Optional registry of user-defined card-list filters (see `cli-indexer add-extra-
 }
 ```
 
-- **`id`**: stable filter slug; bitmap at `extra/<id>.roar`.
-- **`type`**: optional `"format"` or `"property"` for downstream grouping.
-- **`negated`**: when `true`, the bitmap stores an **exception list** (combine with AND NOT at query time); when `false`, an **include list** (AND).
-- **`card_count` / `bitmap_bytes`**: Roaring cardinality and serialized file size at registration time.
-
----
-
-## `manifest.json` (merged index)
-
-### Purpose
-
-`manifest.json` is a high-level summary and provenance record for the merged index build.
-
-### JSON schema
+### `manifest.json` (root unique / merged manifest)
 
 ```json
 {
@@ -635,130 +515,208 @@ Optional registry of user-defined card-list filters (see `cli-indexer add-extra-
   "set": "ALL_SETS",
   "kind": "merge",
   "built_at_secs": 1710000000,
-  "card_count": 123456,
-  "id_gd_count": 7890,
-  "total_bit_span": 130000,
-  "family_count": 999,
+  "card_count": 5455928,
+  "id_gd_count": 818,
+  "total_bit_span": 5455928,
+  "family_count": 527,
   "merge": {
-    "index_dir": "C:\\path\\to\\per_set_indexes",
+    "index_dir": "/path/to/sets_index",
     "source_sets": ["COREKS", "CORE", "ALIZE"],
     "source_manifests": [
-      { "set": "COREKS", "card_count": 40000, "total_bit_span": 45000 }
+      { "set": "COREKS", "card_count": 635928, "total_bit_span": 635928 }
     ]
   }
 }
 ```
 
-### Field definitions
-
-- **`version`** (`u32`): currently `1`.
-- **`set`** (`string`): merged set name (folder name).
-- **`kind`** (`string`): `"merge"` for merged indexes.
-- **`built_at_secs`** (`u64`): unix epoch seconds when written.
-- **`card_count`** (`u32`): sum of `card_count` from all source manifests.
-- **`id_gd_count`** (`usize` in writer; parse as `u64` safely): number of idGd bitmap files actually written (non-empty after merge).
-- **`total_bit_span`** (`u32`): equals `catalog.total_bit_span`.
-- **`family_count`** (`usize` in writer; parse as `u64` safely): number of family entries in `catalog.json`.
-- **`merge`**: provenance:
-  - `index_dir`: the parent folder containing the per-set indexes that were merged
-  - `source_sets`: the ordered set list used for merge planning
-  - `source_manifests`: per-set `{ set, card_count, total_bit_span }` from each input manifest
+*(For single-set builds, `"kind"` is `"build"` and `"merge"` is replaced by `"root"` and optional `"file_limit"`.)*
 
 ---
 
-## Practical extraction recipes
+## Shared CardsData root catalogs (`families.json` & `artist_credits.json`)
 
-### “Give me all card references containing idGd N”
+Written to `<set_out>/families.json` and `<set_out>/artist_credits.json` by both `cli-indexer build --source cardsdata` and `cli-indexer build-nonunique` (and preserved by `cli-indexer merge`).
 
-1. Load `catalog.json`.
-2. Load `id_gd/N.roar` (whole-card bitmap) and iterate its `card_index` values.
-3. For each `card_index`, decode reference using the catalog.
+### `families.json` (`index-core/src/family_catalog.rs`)
 
-Or use `cli-indexer query --id-gd N` (per-line by default; add `--whole-card` for step 2 only).
+Global catalog of every `CardFamilyId` from `CardFamilies.csv` joined with `CardFamilySubTypes.csv`, shared across Unique and non-Unique prints:
 
-### “Intersect multiple idGd constraints” (e.g. trigger 24 AND condition 191)
-
-**Default (`cli-indexer query`, per-line index)** — ids must match on the **same effect line**:
-
-1. Group requested ids by `element_type` from `idgd_catalog.json` (TRIGGER / CONDITION / OUTPUT).
-2. For each line `m1`, `m2`, `m3`, `ec`:
-   - Union per-line bitmaps within each non-empty bucket (e.g. `24_m1.roar` for triggers).
-   - Intersect buckets on that line.
-3. Union results across lines.
-
-Example: `--id-gd 24,191` matches cards where trigger 24 and condition 191 appear together on one line. It does **not** match a card with trigger 24 on line 1 and condition 191 on line 2.
-
-**Legacy (`--whole-card`)** — ids may appear on different lines on the same card:
-
-1. Union all trigger ids using `{id}.roar` files.
-2. Union all condition ids using `{id}.roar` files.
-3. Intersect the bucket groups (same as pre–per-line `cli-indexer` behavior).
-
-Roaring bitmaps support fast set ops for custom consumers:
-
-```rust
-use roaring::RoaringBitmap;
-
-fn intersect_all(mut it: impl Iterator<Item = RoaringBitmap>) -> RoaringBitmap {
-    let mut acc = match it.next() {
-        Some(b) => b,
-        None => return RoaringBitmap::new(),
-    };
-    for b in it {
-        acc &= b;
+```json
+{
+  "families": [
+    {
+      "id": 302,
+      "name": {
+        "de_DE": "Kelon-Elementar",
+        "en_US": "Kelon Elemental",
+        "es_ES": "Elemental de Kelon",
+        "fr_FR": "Élémentaire de Kélon",
+        "it_IT": "Elementale di Kelon"
+      },
+      "card_type": "CHARACTER",
+      "subtypes": ["ELEMENTAL"]
     }
-    acc
+  ]
 }
 ```
 
-### “Read stats/effects for the first K matches”
+Fields of `FamilyCatalogEntry`:
 
-For each matching `card_index`:
+- **`id`** (`i64`): canonical `CardFamilyId`.
+- **`name`** (`BTreeMap<String, String>`): non-empty localized names (`en_US`, `fr_FR`, `es_ES`, `de_DE`, `it_IT`).
+- **`card_type`** (`string`): `CardTypeReference` (e.g. `"CHARACTER"`, `"SPELL"`, `"LANDMARK_PERMANENT"`, `"EXPEDITION_PERMANENT"`, `"HERO"`, `"TOKEN"`).
+- **`subtypes`** (`string[]`): deduplicated uppercase `CardSubTypeReference` codes in CSV order.
 
-- Decode reference with `catalog.json`.
-- Read the row at `card_index` from `cards.bin` and extract numeric stats and idGd slots.
+### `artist_credits.json` (`index-core/src/artist_credits.rs`)
 
----
+Maps each printed artist credit (`Artists.csv` `NickName`) to its sorted list of searchable individual/studio names (`ArtistCreditMembers.csv` members when team-credited, or `[credit]` otherwise):
 
-## Compatibility notes and constraints
-
-- **Endianness**: all `u16` values in `cards.bin` are little-endian.
-- **Types**:
-  - `card_index`, `start_bit`, `total_bit_span`, `max_unique_id` are `u32`.
-  - Bitmap cardinalities are `u64`.
-- **Sparse output**:
-  - `id_gd/<id>.roar` exists only if the whole-card bitmap is non-empty.
-  - `id_gd/<id>_m1.roar` (and `_m2`, `_m3`, `_ec`) exist only if that per-line bitmap is non-empty.
-  - `stats/<field>/<value>.roar` exists only for non-empty buckets.
-  - `factions/<FACTION>.roar` exists only if that faction occurs at least once.
-- **`idgd_catalog.json`**:
-  - `element_type` is authoritative for query bucketing into TRIGGER/CONDITION/OUTPUT.
-  - `is_echo` distinguishes main-effect vs echo-effect idGds (`null` = indexed in both; treat as invalid).
-  - Nested `m1`/`m2`/`m3`/`ec` objects are omitted when the corresponding per-line file was not written.
-- **Query tools**: `cli-indexer query` and `bench-query` default to per-line bitmaps; `--whole-card` selects `{id}.roar` only. Indexes built before per-line bitmaps were added must be rebuilt for default query to return results.
+```json
+{
+  "version": 1,
+  "credits": {
+    "Edward Chee - Seok Yeong": ["Edward Cheekokseang", "Gamon Studio", "Seok Yeong"],
+    "Zero Wen": ["Zero Wen"]
+  }
+}
+```
 
 ---
 
-## Non-unique sub-index (`nonunique/`)
+## Non-unique sub-index (`ALL_SETS/nonunique/`)
 
-When built via `cli-indexer build-nonunique`, the following structured effect and localization artifacts live under `nonunique/`:
+Defined in `index-core/src/nonunique.rs` and produced by `cli-indexer build-nonunique`. All bitmaps and parallel arrays under `nonunique/` are indexed by `print_index` (`0 <= print_index < card_count`), ordered by `(card_family_id, reference)`.
 
-- **`nonunique/id_gd/*.roar`**: sparse Roaring bitmaps indexed by `print_index`, written as `<id_gd>.roar` (whole print), `<id_gd>_m<N>.roar` (1-based main effect line), and `<id_gd>_ec.roar` (echo/support slot).
-- **`nonunique/idgd_catalog.json`**: `{ "entries": [ { id_gd, element_type, translations, is_main, is_echo, main_lines, spell_only, card_types } ] }`, where `spell_only` is omitted when `false` and `card_types` lists distinct `CardTypeReference` values carrying that fragment (omitted when empty).
-- **`nonunique/keywords.json`**: `{ "<KEYWORD_REF>": { "<locale>": "<display_text>" } }` used at load time for localized effect-text search expansion.
+### `nonunique/manifest.json` (`NonUniqueManifest`)
+
+```json
+{
+  "version": 1,
+  "set": "ALL_SETS",
+  "built_at_secs": 1710000000,
+  "card_count": 3463,
+  "source_sets": ["CORE", "COREKS", "ALIZE", "BISE"]
+}
+```
+
+- **`source_sets`** (`string[]`, optional): present when multiple `--set` codes were combined into one non-unique index; omitted for single-set builds.
+
+### `nonunique/catalog.json` (`NonUniqueCatalog`)
+
+Maps `print_index` directly to its card `reference` string (`references[print_index]`):
+
+```json
+{
+  "set": "ALL_SETS",
+  "references": [
+    "ALT_CORE_B_AX_01_C",
+    "ALT_CORE_B_AX_02_C",
+    "ALT_CORE_B_AX_02_R1"
+  ]
+}
+```
+
+### `nonunique/cards.bin` (`CompactNonUniqueFields`, 9 bytes)
+
+Fixed-width binary table of `RECORD_SIZE = 9` bytes per print (`len(nonunique/cards.bin) == card_count * 9`):
+
+```text
+offset  size  name            type   notes
+0       1     faction_code    u8     0=unknown/NE, 1..=6 = AX, BR, LY, MU, OR, YZ
+1       1     rarity_code     u8     0=unknown, 1=C, 2=R, 3=E, 4=U
+2       1     product_code    u8     0=unknown, 1=B, 2=A, 3=P
+3       1     is_serialized   u8     0=false, 1=true
+4       1     main_cost       u8     0..=15 (0 when card type has no main_cost; check prints.json / stats/)
+5       1     recall_cost     u8     0..=15 (0 when absent)
+6       1     mountain_power  u8     0..=15 (0 when absent)
+7       1     ocean_power     u8     0..=15 (0 when absent)
+8       1     forest_power    u8     0..=15 (0 when absent)
+```
+
+### `nonunique/prints.json` (`NonUniquePrintMeta[]`)
+
+JSON array parallel to `nonunique/catalog.json` (`prints[print_index]`), carrying full per-print metadata for hydrating `CardV2`:
+
+```json
+[
+  {
+    "reference": "ALT_CORE_B_AX_02_R1",
+    "card_family_id": 20,
+    "set": "CORE",
+    "set_name": "Beyond the Gates",
+    "set_code": "BTG",
+    "faction": "AX",
+    "rarity": "R",
+    "product": "B",
+    "is_serialized": false,
+    "is_banned": false,
+    "is_errated": true,
+    "is_suspended": false,
+    "artist": "Alice Artist",
+    "collector_number": "BTG-002-R",
+    "card_type": "CHARACTER",
+    "card_sub_types": ["HUMANKIND"],
+    "keywords": ["ECHO", "FLEETING"],
+    "main_cost": 2,
+    "recall_cost": 2,
+    "forest_power": 0,
+    "mountain_power": 0,
+    "ocean_power": 3,
+    "main_effect": { "en_US": "Fleeting.", "fr_FR": "Fugace." },
+    "echo_effect": { "en_US": "{D} : Support text.", "fr_FR": "{D} : Texte soutien." },
+    "abilities": [
+      { "is_echo": false, "line": 1, "output": 101 },
+      { "is_echo": true, "line": 1, "output": 102 }
+    ]
+  }
+]
+```
+
+Notes on `NonUniquePrintMeta`:
+
+- Nullable stats (`main_cost`, `recall_cost`, `forest_power`, `mountain_power`, `ocean_power`) serialize as `null` when the card type does not carry that stat (e.g. Heroes, Landmarks, Tokens), distinguishing `null` from `0`.
+- Optional Hero capacity fields **`permanent`** (`u8`) and **`reserve`** (`u8`) are included when present and omitted (`skip_serializing_if = "Option::is_none"`) otherwise.
+- Optional **`set_code`**, **`collector_number`**, and **`abilities`** (`NonUniqueAbilityLine[]`: `{ is_echo: bool, line: u8, trigger?: u32, condition?: u32, output?: u32 }`) are omitted when empty/`None`.
+
+### Auxiliary JSON tables under `nonunique/`
+
+- **`nonunique/card_types.json`**: `BTreeMap<String, BTreeMap<String, String>>` mapping each `CardTypeReference` (e.g. `"CHARACTER"`, `"SPELL"`, `"HERO"`, `"LANDMARK_PERMANENT"`) to its localized display names (`en_US`, `fr_FR`, `es_ES`, `de_DE`, `it_IT`).
+- **`nonunique/effect_text.json`**: `Vec<BTreeMap<String, String>>` parallel to `catalog.json` (`effect_text[print_index][locale]`), storing space-joined effect text with `[KEYWORD]` tokens already expanded into localized display text for fast full-text search.
+- **`nonunique/keywords.json`**: `BTreeMap<String, BTreeMap<String, String>>` (`keyword_ref -> locale -> display_text` from `Keywords.csv`, excluding empty display tokens like `BB`), also bound onto `UniquesIndex` at load time so unique `effectText`/`q` search expands localized keywords identically.
+- **`nonunique/idgd_catalog.json`**: `{ "entries": NonUniqueIdGdEntry[] }` where each entry contains `{ id_gd: u32, element_type: string, translations: { locale: string }, is_main: bool, is_echo: bool, main_lines?: u8[], spell_only?: bool, card_types?: string[] }` (`main_lines`, `spell_only`, and `card_types` are omitted when empty/`false`).
+
+### Roaring bitmaps & the `_index.json` convention under `nonunique/`
+
+All `.roar` files under `nonunique/` are sparse (omitted when empty):
+
+- **Single-flag bitmaps**:
+  - `nonunique/serialized.roar` — prints with `is_serialized == true`.
+  - `nonunique/has_no_effect.roar` — prints with both `main_effect` and `echo_effect` empty.
+  - `nonunique/status/{banned,errated,suspended}.roar` — status flags.
+  - `nonunique/cost_relations/{equal,main_higher,recall_higher}.roar` — cost comparisons among prints carrying both `main_cost` and `recall_cost`.
+- **Structured ability bitmaps (`nonunique/id_gd/`)**:
+  - `<id_gd>.roar` (whole print), `<id_gd>_m1.roar` .. `<id_gd>_mN.roar` (1-based main ability line, `N` discovered from `idgd_catalog.json` `main_lines`), and `<id_gd>_ec.roar` (echo/support ability).
+- **Fixed-code directories (probed directly by known code, no `_index.json`)**:
+  - `nonunique/factions/{AX,BR,LY,MU,OR,YZ,NE}.roar` (includes neutral `NE` tokens/cards).
+  - `nonunique/rarity/{C,R,E,U}.roar`.
+  - `nonunique/product/{B,A,P}.roar`.
+  - `nonunique/stats/{main_cost,recall_cost,mountain_power,ocean_power,forest_power}/{00..15}.roar` (prints with blank CSV stats are **not** placed in `00.roar`).
+- **Open-ended directories with `_index.json`**:
+  - `nonunique/set/`, `nonunique/type/`, `nonunique/subtype/`, `nonunique/family/`, and `nonunique/keywords/`.
+  - Because `IndexStorage` backends such as `.tar.zst` archives, HTTP URLs, and object stores do not rely on filesystem directory listing, `write_named_bitmaps` writes a **`_index.json`** file in each of these directories containing a JSON string array of every non-empty bitmap name written alongside it (e.g. `["CORE", "COREKS", "ALIZE"]` corresponding to `CORE.roar`, `COREKS.roar`, `ALIZE.roar`). Loaders read `_index.json` first and then load `<name>.roar` for each listed entry.
 
 ---
 
 ## Reference implementation sources
 
-This format is defined by the `index-core` library and `cli-indexer` CLI:
-
-- `index-core/src/merge.rs` (merged index writer)
-- `index-core/src/catalog.rs` (catalog schema + decode)
-- `index-core/src/compact.rs` (`cards.bin` record layout)
-- `index-core/src/idgd_catalog.rs` (`idgd_catalog.json` schema, including `is_echo`)
-- `index-core/src/query.rs` (per-line vs `--whole-card` query)
-- `cli-indexer/src/bench_query.rs` (benchmark preload + query modes)
+- `index-core/src/catalog.rs` (`Catalog`, `FamilyEntry` schema + bit/reference resolution)
+- `index-core/src/compact.rs` (Unique 32-byte `cards.bin` layout)
+- `index-core/src/idgd_catalog.rs` (`IdGdCatalog`, `IdGdCatalogEntry` with `is_main` / `is_echo` / `duplicated_id_gd`)
 - `index-core/src/stat_index.rs` (`stats_summary.json` + bucket layout)
-- `index-core/src/faction_index.rs` (`factions_summary.json` + bitmap layout)
-
+- `index-core/src/faction_index.rs` (`factions_summary.json` + faction bitmaps)
+- `index-core/src/status_index.rs` (`status/{banned,errated,suspended}.roar`)
+- `index-core/src/family_catalog.rs` (`families.json` schema)
+- `index-core/src/artist_credits.rs` (`artist_credits.json` schema)
+- `index-core/src/nonunique.rs` (`ALL_SETS/nonunique/` 9-byte `cards.bin`, JSON catalogs, bitmaps, `_index.json`)
+- `index-core/src/merge.rs` (Unique multi-set merge + overlap-group ordering)
+- `index-core/src/query.rs` & `cli-indexer/src/bench_query.rs` (CLI query & benchmark harness)

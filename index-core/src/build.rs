@@ -188,9 +188,9 @@ pub fn build(
 
 /// Build a unique-card index from a [`CardsDataSet`] checkout instead of Equinox JSON.
 ///
-/// Per [`cli-indexer/plans/15-cardsdata-csv-ingestion.md`], `cardsdata_root` is a `CardsData`
-/// checkout (`data/csv/...` under it), not the `json/<SET>/...` layout `build()` expects. This
-/// reuses `apply_card_index` / `write_index_outputs` unchanged — only card *loading* differs.
+/// `cardsdata_root` is a `CardsData` checkout (`data/csv/...` under it), not the `json/<SET>/...`
+/// layout `build()` expects. This reuses `apply_card_index` / `write_index_outputs` unchanged —
+/// only card *loading* differs.
 ///
 /// `options.profile` has no effect yet: per-file read/parse timings don't apply to CSV ingestion
 /// (the whole dataset is parsed up front by `CardsDataSet::load`, not per card).
@@ -279,9 +279,8 @@ pub fn build_from_cardsdata(
 
     write_progress.finish();
 
-    // Global (not per-set) family catalog, written alongside this set's own files — see
-    // cli-indexer/plans/23-family-catalog.md. Idempotent with build-nonunique's own write of the
-    // same content to the same path.
+    // Global (not per-set) family catalog, written alongside this set's own files. Idempotent
+    // with build-nonunique's own write of the same content to the same path.
     crate::family_catalog::build_family_catalog(cardsdata_root)?
         .save(&set_out.join("families.json"))?;
     // Same for the artist credit -> searchable names mapping (`artist_credits.json`).

@@ -273,7 +273,6 @@ pub struct CardsRequest {
     pub limit: usize,
     pub cursor: Option<u32>,
     /// 1-indexed direct page access (via bitmap rank/select), mutually exclusive with `cursor`.
-    /// See `uniques-http-api/plans/20-page-pagination.md`.
     pub page: Option<u32>,
     pub sort: Option<CardsSort>,
     pub filters: AbilityFilters,

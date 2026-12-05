@@ -750,7 +750,8 @@ pub fn subtype_names_from_index(index: &UniquesIndex) -> BTreeMap<String, BTreeM
 }
 
 /// `SET-FAMILY-U-UID` (e.g. `BTG-011-U-5`) — `None` if either `set.code` or
-/// `collector_family_number` is missing (older index, or the deferred `cardsdata.rs` path).
+/// `collector_family_number` is missing (e.g. legacy indexes built before collector-number
+/// ingestion).
 fn build_collector_number(family: &index_core::catalog::FamilyEntry, card_index: u32) -> Option<String> {
     let code = family.set.code.as_deref()?;
     let family_collector_number = family.collector_family_number.as_deref()?;
@@ -785,9 +786,8 @@ fn family_match_from_index(
     })
 }
 
-/// `page` is 1-indexed and always applied (defaulting to page 1) — an unbounded response here is
-/// exactly the "browsing a whole unique category crashes the renderer" problem Lot 3 fixes, so
-/// unlike before this lot, `withFamilies` no longer returns every matching family in one response.
+/// `page` is 1-indexed and always applied (defaulting to page 1) so `withFamilies` slices matching
+/// families by `page` and `limit` rather than returning an unbounded response.
 pub(crate) fn families_from_bitmap(
     state: &UniquesIndex,
     bitmap: &RoaringBitmap,

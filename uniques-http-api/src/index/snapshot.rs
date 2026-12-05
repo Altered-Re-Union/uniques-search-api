@@ -34,11 +34,10 @@ pub(crate) enum CardLookupError {
 #[derive(Clone)]
 pub struct QuerySnapshot {
     pub index: Arc<UniquesIndex>,
-    /// `None` when this index root has no `nonunique/` files yet (see Lot 2 / plan 19) — every
-    /// index built before that lot still loads fine, just without `/api/v2/search` results.
+    /// `None` when this index root has no `nonunique/` files — legacy unique-only indexes still
+    /// load cleanly without non-unique results.
     pub nonunique: Option<Arc<NonUniqueQueryIndex>>,
-    /// Shared family name/type/subtypes, by `CardFamilyId` — empty when `families.json` is absent
-    /// (see Lot 5 / plan 23).
+    /// Shared family name/type/subtypes, by `CardFamilyId` — empty when `families.json` is absent.
     pub families: Arc<BTreeMap<i64, FamilyCatalogEntry>>,
     pub formats: Arc<FormatIndex>,
     pub collections: CollectionStore,

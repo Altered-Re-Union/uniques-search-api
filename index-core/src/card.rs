@@ -39,9 +39,8 @@ pub struct CardJson {
     /// (which has no CardsData id to offer), `Some` when sourced via `cardsdata.rs`.
     #[serde(default)]
     pub card_family_id: Option<i64>,
-    /// Raw `collectorNumberFormatted` (e.g. `"BTG-011-U-5"`) — `Some` on the JSON-crawl path (the
-    /// key is already present in raw Equinox card JSON); `None` on the `cardsdata.rs` path until
-    /// that ingestion is wired (see `cli-indexer/plans/24-collector-number-ingestion.md`).
+    /// Raw `collectorNumberFormatted` (e.g. `"BTG-011-U-5"`), populated by both the Equinox
+    /// JSON-crawl and `CardsData` CSV ingestion paths.
     #[serde(default)]
     pub collector_number_formatted: Option<String>,
 }
@@ -432,8 +431,7 @@ pub fn family_card_sub_types(card: &CardJson) -> Vec<FamilyCardSubType> {
 ///
 /// `collectorNumberFormatted` is `{setCode}-{familyCollectorNumber}-U-{uniqueId}` for uniques —
 /// only the second segment is new information (`setCode` and `uniqueId` are already derivable
-/// elsewhere), and it's constant across every print in a family. See
-/// `cli-indexer/plans/24-collector-number-ingestion.md`.
+/// elsewhere), and it's constant across every print in a family.
 pub fn family_collector_number(card: &CardJson) -> Option<String> {
     let raw = card.collector_number_formatted.as_deref()?;
     raw.split('-').nth(1).map(str::to_string)

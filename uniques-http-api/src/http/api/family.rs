@@ -1,13 +1,12 @@
-//! `GET /api/v2/family/{id}` — family as a first-class concept (Lot 5, first slice).
+//! `GET /api/v2/family/{id}` — card family lookup across rarities.
 //!
-//! See `cli-indexer/plans/23-family-catalog.md`. Returns the family's name/type/subtypes once
-//! (from `families.json`), plus every matching unique and non-unique print.
+//! Returns the family's name/type/subtypes once (from `families.json`), plus every matching unique
+//! and non-unique print.
 //!
 //! `uniquePrints` is paginated (`page`/`limit`, default 100): a family can have thousands of
-//! unique instances, and returning them unbounded is exactly the RAM problem Lot 3 (plan 20) fixed
-//! for `withFamilies` — no point reintroducing it here. `nonUniquePrints` isn't: a family's
-//! non-unique print count is always small (a handful of rarities/products), not worth the
-//! complexity.
+//! unique instances, so returning them unbounded would risk large payloads just like unpaginated
+//! `withFamilies`. `nonUniquePrints` isn't paginated: a family's non-unique print count is always
+//! small (a handful of rarities/products).
 
 use std::collections::BTreeMap;
 

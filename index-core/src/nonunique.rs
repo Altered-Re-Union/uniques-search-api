@@ -1,19 +1,17 @@
-//! Standalone non-unique card index: CSV ingestion, compact records, and bitmaps.
+//! Non-unique card index: CSV ingestion, compact records, JSON metadata, and Roaring bitmaps.
 //!
-//! First slice per [`cli-indexer/plans/16-nonunique-index.md`]: faction, rarity, product,
-//! serialization, and the 5 stats shared with uniques. Extended (see
-//! `docs/non-unique-refonte-decisions.md`) with set/edition, card type, subtypes, families,
-//! keywords, structured effect bitmaps (`id_gd`), and banned/errated/suspended status — resolved
-//! via `CardFamilyId` and `EffectFragments` joins against CardsData CSVs. `PERMANENT` / `RESERVE`
-//! stats remain out of scope (D12).
+//! Indexes faction (including neutral `NE`), rarity, product, serialization, the 5 numeric stats
+//! shared with uniques, cost relations, set/edition, card type, subtypes, families, keywords,
+//! structured positive-`idGd` effect bitmaps, and banned/errated/suspended status — resolved via
+//! `CardFamilyId` and `EffectFragments` joins against CardsData CSVs (see `docs/architecture.md`).
+//! Hero `PERMANENT` / `RESERVE` capacities are carried in `prints.json` (`NonUniquePrintMeta`)
+//! without dedicated stat bitmaps.
 //!
 //! Unlike uniques, a non-unique print isn't a numbered instance within a family span — each row is
 //! its own print, addressed by its position (`print_index`) in a flat, sorted list. So this module
 //! has no `CatalogBuilder`-equivalent bit-span logic, and no `CardJson` detour either: CSV rows go
 //! straight to [`CompactNonUniqueFields`] (family-level facets like type/subtypes are resolved into
 //! bitmaps directly at build time, not carried in the compact per-print record).
-//!
-//! [`cli-indexer/plans/16-nonunique-index.md`]: https://github.com/Altered-Re-Union/uniques-search-api/blob/main/cli-indexer/plans/16-nonunique-index.md
 
 use crate::csv_util::read_all;
 use anyhow::{Context, Result};
@@ -58,7 +56,7 @@ pub fn rarity_reference_from_code(code: u8) -> Option<&'static str> {
 }
 
 /// Map `ProductReference` to an on-disk code (`0` = unknown/unmapped). This is also where
-/// "alt-art" already lives (`A`) — see decision D4, no separate alt-art flag needed.
+/// "alt-art" already lives (`A`), so no separate alt-art flag is needed.
 fn product_code_from_reference(reference: &str) -> u8 {
     match reference {
         "B" => 1,

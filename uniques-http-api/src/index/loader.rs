@@ -511,8 +511,7 @@ pub fn build_family_lookup_index(catalog: &Catalog) -> FamilyLookupIndex {
 /// Keyed on the collector number's own `SET-FAMILY` segments (e.g. `("BTG", "011")`), which use a
 /// **different** namespace than `FamilyKey`'s `(set reference, faction, family_number)` — the set
 /// segment is the display `code` (`BTG`), not the internal set reference (`COREKS`), and the family
-/// segment is `collector_family_number`, unrelated to `family_number`. See
-/// `cli-indexer/plans/24-collector-number-ingestion.md`.
+/// segment is `collector_family_number`, unrelated to `family_number`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CollectorNumberKey {
     pub set_code: String,
@@ -575,9 +574,10 @@ impl CollectorNumberLookupIndex {
     }
 }
 
-/// Families missing either `set.code` or `collector_family_number` (older index, or the deferred
-/// `cardsdata.rs` path) are simply absent from this index — resolution for them falls through to
-/// `NotFound`, matching the `Option`-all-the-way-down tolerance the rest of this field uses.
+/// Families missing either `set.code` or `collector_family_number` (e.g. legacy indexes built
+/// before collector-number ingestion) are simply absent from this index — resolution for them falls
+/// through to `NotFound`, matching the `Option`-all-the-way-down tolerance the rest of this field
+/// uses.
 pub fn build_collector_number_lookup_index(catalog: &Catalog) -> CollectorNumberLookupIndex {
     let mut by_key: HashMap<CollectorNumberKey, Vec<FamilySpan>> = HashMap::new();
     for family in &catalog.families {

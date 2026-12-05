@@ -42,8 +42,7 @@ pub async fn get_cards_v2(
 
 /// Same parameters as `GET /api/v2/cards`, carried in a form-urlencoded body instead of the query
 /// string — for callers who'd otherwise hit the query-string size ceiling with a large `ref[]`/
-/// `collectorNumber[]` list. Identical response shape, identical semantics — see
-/// `uniques-http-api/plans/25-post-cards-endpoint.md`.
+/// `collectorNumber[]` list. Identical response shape, identical semantics.
 pub async fn post_cards_v2(
     State(server): State<ServerState>,
     body: String,
