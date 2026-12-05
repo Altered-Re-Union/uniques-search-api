@@ -25,6 +25,52 @@ impl TarZstIndexStorage {
         Self::open_from_reader(Cursor::new(bytes), source_label.into())
     }
 
+    /// Stream an archive on disk and return only `target_relative_path` without loading remaining entries
+    /// (such as `cards.bin` or bitmaps) into memory.
+    pub fn read_single_entry(path: &Path, target_relative_path: &str) -> Result<Vec<u8>> {
+        let file = File::open(path)
+            .with_context(|| format!("open archive {}", path.display()))?;
+        Self::read_single_entry_from_reader(file, path, target_relative_path)
+    }
+
+    pub(crate) fn read_single_entry_from_reader(
+        reader: impl Read,
+        source_label: &Path,
+        target_relative_path: &str,
+    ) -> Result<Vec<u8>> {
+        let decoder = zstd::Decoder::new(reader)
+            .with_context(|| format!("open zstd decoder for {}", source_label.display()))?;
+        let mut archive = Archive::new(decoder);
+
+        for entry in archive
+            .entries()
+            .with_context(|| format!("read tar entries from {}", source_label.display()))?
+        {
+            let mut entry = entry.with_context(|| {
+                format!("read tar entry from {}", source_label.display())
+            })?;
+            if entry.header().entry_type().is_dir() {
+                continue;
+            }
+            let Some(relative_path) = normalize_entry_path(&entry.path()?) else {
+                continue;
+            };
+            if relative_path != target_relative_path {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).with_context(|| {
+                format!("read {target_relative_path} from {}", source_label.display())
+            })?;
+            return Ok(bytes);
+        }
+
+        anyhow::bail!(
+            "missing {target_relative_path} in archive {}",
+            source_label.display()
+        )
+    }
+
     fn open_from_reader(reader: impl Read, source_label: PathBuf) -> Result<Self> {
         let decoder = zstd::Decoder::new(reader)
             .with_context(|| format!("open zstd decoder for {}", source_label.display()))?;
@@ -117,5 +163,37 @@ mod tests {
             Some("id_gd/1.roar")
         );
         assert_eq!(normalize_entry_path(Path::new(".")), None);
+    }
+
+    #[test]
+    fn read_single_entry_extracts_target_without_loading_other_entries() {
+        let mut tar_buf = Vec::new();
+        {
+            let encoder = zstd::Encoder::new(&mut tar_buf, 1).unwrap();
+            let mut builder = tar::Builder::new(encoder);
+
+            let mut hdr1 = tar::Header::new_gnu();
+            let payload1 = b"big binary payload";
+            hdr1.set_size(payload1.len() as u64);
+            hdr1.set_cksum();
+            builder.append_data(&mut hdr1, "cards.bin", &payload1[..]).unwrap();
+
+            let mut hdr2 = tar::Header::new_gnu();
+            let payload2 = br#"{"built_at_secs":42}"#;
+            hdr2.set_size(payload2.len() as u64);
+            hdr2.set_cksum();
+            builder.append_data(&mut hdr2, "./manifest.json", &payload2[..]).unwrap();
+
+            let encoder = builder.into_inner().unwrap();
+            encoder.finish().unwrap();
+        }
+
+        let got = TarZstIndexStorage::read_single_entry_from_reader(
+            Cursor::new(&tar_buf),
+            Path::new("test.tar.zst"),
+            "manifest.json",
+        )
+        .unwrap();
+        assert_eq!(got, br#"{"built_at_secs":42}"#);
     }
 }

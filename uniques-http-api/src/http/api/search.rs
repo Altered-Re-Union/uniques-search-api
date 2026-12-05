@@ -2,8 +2,8 @@
 //!
 //! Combines `UniquesIndex` and `NonUniqueQueryIndex` behind one response shape (`cards[]` items
 //! tagged with `"kind": "unique" | "nonunique"` and serialized as rich `CardV2` objects),
-//! supporting full filtering, branch exclusion (e.g. effect/support filters are uniques-only;
-//! non-Character types, `NE` faction, `COMMON`/`RARE`/`EXALTED` rarities, and non-standard
+//! supporting unified effect/support/text/format filtering across both branches, branch-specific
+//! facets (non-Character types, `NE` faction, `COMMON`/`RARE`/`EXALTED` rarities, and non-standard
 //! variations apply to non-uniques), and global sorting across both branches without sorting raw
 //! card vectors per request.
 
@@ -13,34 +13,27 @@ use std::collections::BTreeMap;
 use axum::extract::{DefaultBodyLimit, RawQuery, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use index_core::bitmap::EffectLine;
-use index_core::idgd_catalog::IdGdCatalogEntry;
-use index_core::nonunique::{canonical_keyword, NonUniquePrintMeta};
+use index_core::effect_text::canonical_keyword;
+use index_core::nonunique::NonUniquePrintMeta;
 use index_core::stat_index::StatField;
 use roaring::RoaringBitmap;
 use serde::Serialize;
 
-use crate::collections::CollectionStore;
 use crate::config::CardsSettings;
-use crate::formats::FormatIndex;
-use crate::http::api::cards::models::{
-    AbilityFilters, CardV2, CardsRequest, CardsSort, CompareOp, CostPredicate, CostRelation,
-    EffectCombineMode, EffectSlotFilter, SortDir, SortField,
-};
+use crate::http::api::cards::models::{AbilityFilters, CardV2, CardsSort, SortDir, SortField};
 use crate::http::api::cards::parse::{
-    get_first, has_any, parse_collection, parse_collector_numbers, parse_cost_predicate,
-    parse_artists, parse_cost_relation, parse_effect_mode, parse_effect_slots, parse_format,
-    parse_has_no_effect, parse_has_zero_power, parse_id_list, parse_name, parse_q, parse_query_multimap, parse_refs, parse_sets, parse_sort,
-    parse_sub_types, parse_u32, parse_usize, resolve_collection_filter, resolve_format_filter,
-    validate_idgd_types, QueryMultiMap,
+    get_first, has_any, parse_artists, parse_collection, parse_collector_numbers,
+    parse_cost_predicate, parse_cost_relation, parse_effect_mode, parse_effect_slots, parse_format,
+    parse_has_no_effect, parse_has_zero_power, parse_id_list, parse_name, parse_q,
+    parse_query_multimap, parse_refs, parse_sets, parse_sort, parse_sub_types, parse_u32,
+    parse_usize, resolve_collection_filter, resolve_format_filter, QueryMultiMap,
 };
 use crate::http::api::error::{bad_request, map_query_error, ApiResult};
-use crate::http::state::QuerySnapshot;
 use crate::http::ServerState;
 use crate::index::loader::{faction_sort_rank, normalize_name_for_search, set_release_rank};
 use crate::index::{
-    build_bitmap, card_v2_from_index, enrich_unique_card_v2, nonunique_card_v2,
-    subtype_names_from_index, NonUniqueQueryIndex, UniquesIndex,
+    search_bitmaps, KeywordMode, KindFilter, NonUniqueQueryIndex, QuerySnapshot, SearchRequest,
+    UniquesIndex, VariationKind,
 };
 
 pub fn router(cards: &CardsSettings) -> Router<ServerState> {
@@ -56,209 +49,6 @@ pub fn router(cards: &CardsSettings) -> Router<ServerState> {
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KindFilter {
-    All,
-    UniqueOnly,
-    NonUniqueOnly,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeywordMode {
-    Or,
-    And,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VariationKind {
-    Standard,
-    AltArt,
-    Promo,
-    Serialized,
-}
-
-struct SearchRequest {
-    q: Option<String>,
-    name: Option<String>,
-    effect_text: Option<String>,
-    effects: Vec<EffectSlotFilter>,
-    effect_mode: EffectCombineMode,
-    support_t: Vec<u32>,
-    support_c: Vec<u32>,
-    support_o: Vec<u32>,
-    factions: Vec<String>,
-    sets: Vec<String>,
-    rarities: Vec<String>,
-    card_types: Vec<String>,
-    sub_types: Vec<String>,
-    keywords: Vec<String>,
-    keyword_mode: KeywordMode,
-    products: Vec<String>,
-    variations: Vec<VariationKind>,
-    serialized: Option<bool>,
-    family: Option<i64>,
-    banned: Option<bool>,
-    errated: Option<bool>,
-    suspended: Option<bool>,
-    main_cost: Option<CostPredicate>,
-    recall_cost: Option<CostPredicate>,
-    mountain_power: Option<CostPredicate>,
-    ocean_power: Option<CostPredicate>,
-    forest_power: Option<CostPredicate>,
-    cost_relation: Option<CostRelation>,
-    has_no_effect: Option<bool>,
-    has_zero_power: bool,
-    artists: Vec<String>,
-    refs: Vec<String>,
-    collector_numbers: Vec<String>,
-    format: Option<String>,
-    collection: Option<String>,
-    kind: KindFilter,
-    sort: Option<CardsSort>,
-    page: Option<u32>,
-    offset: Option<usize>,
-    limit: usize,
-    debug_bga_trigram: bool,
-}
-
-impl SearchRequest {
-    fn has_unique_only_effects(&self) -> bool {
-        !self.effects.is_empty()
-            || !self.support_t.is_empty()
-            || !self.support_c.is_empty()
-            || !self.support_o.is_empty()
-    }
-
-    fn nonunique_branch_excluded(&self) -> bool {
-        if self.kind == KindFilter::UniqueOnly || self.has_unique_only_effects() {
-            return true;
-        }
-        // Formats only index uniques for now (e.g. Frontier include-list of uniques).
-        if self.format.is_some() {
-            return true;
-        }
-        if !self.rarities.is_empty()
-            && !self
-                .rarities
-                .iter()
-                .any(|r| matches!(r.as_str(), "C" | "R" | "E"))
-        {
-            return true;
-        }
-        false
-    }
-
-    fn unique_branch_excluded(&self) -> bool {
-        if self.kind == KindFilter::NonUniqueOnly {
-            return true;
-        }
-        if !self.rarities.is_empty() && !self.rarities.iter().any(|r| r == "U") {
-            return true;
-        }
-        if !self.card_types.is_empty() && !self.card_types.iter().any(|t| t == "CHARACTER") {
-            return true;
-        }
-        if !self.factions.is_empty()
-            && !self.factions.iter().any(|f| f != "NE")
-        {
-            return true;
-        }
-        if !self.products.is_empty() && !self.products.iter().any(|p| p == "B") {
-            return true;
-        }
-        if !self.variations.is_empty()
-            && !self
-                .variations
-                .iter()
-                .any(|v| *v == VariationKind::Standard)
-        {
-            return true;
-        }
-        if self.serialized == Some(true) {
-            return true;
-        }
-        if self.effect_text.is_some() {
-            // `effectText` is targeted for non-unique card effect substring search, though we can
-            // fall through if combined; keeping uniques excluded when strictly filtering by effectText
-            // unless empty.
-            return true;
-        }
-        false
-    }
-
-    fn to_cards_request(&self) -> Option<CardsRequest> {
-        let factions: Vec<index_core::faction_index::Faction> = self
-            .factions
-            .iter()
-            .filter_map(|f| match f.as_str() {
-                "AX" => Some(index_core::faction_index::Faction::Ax),
-                "BR" => Some(index_core::faction_index::Faction::Br),
-                "LY" => Some(index_core::faction_index::Faction::Ly),
-                "MU" => Some(index_core::faction_index::Faction::Mu),
-                "OR" => Some(index_core::faction_index::Faction::Or),
-                "YZ" => Some(index_core::faction_index::Faction::Yz),
-                _ => None,
-            })
-            .collect();
-        if !self.factions.is_empty() && factions.is_empty() {
-            return None;
-        }
-        let sets: Vec<String> = self
-            .sets
-            .iter()
-            .flat_map(|s| match s.to_ascii_uppercase().as_str() {
-                "BTG" => vec!["CORE".to_string(), "COREKS".to_string()],
-                "TBF" => vec!["ALIZE".to_string()],
-                "WFM" => vec!["BISE".to_string()],
-                "SKY" => vec!["CYCLONE".to_string()],
-                "SDU" => vec!["DUSTER".to_string()],
-                "SDUCB" => vec!["DUSTERCB".to_string()],
-                "SDUOP" => vec!["DUSTEROP".to_string()],
-                "SDUTOP" => vec!["DUSTERTOP".to_string()],
-                "ROC" => vec!["EOLE".to_string()],
-                "ROCCB" => vec!["EOLECB".to_string()],
-                "ROCOP" => vec!["EOLEOP".to_string()],
-                "ROCTOP" => vec!["EOLETOP".to_string()],
-                "NEJ" => vec!["FUGUE".to_string()],
-                other => vec![other.to_string()],
-            })
-            .collect();
-        Some(CardsRequest {
-            filters: AbilityFilters {
-                effects: self.effects.clone(),
-                effect_mode: self.effect_mode,
-                support_t: self.support_t.clone(),
-                support_c: self.support_c.clone(),
-                support_o: self.support_o.clone(),
-            },
-            factions,
-            sets,
-            main_cost: self.main_cost.clone(),
-            recall_cost: self.recall_cost.clone(),
-            forest_power: self.forest_power.clone(),
-            mountain_power: self.mountain_power.clone(),
-            ocean_power: self.ocean_power.clone(),
-            name: self.name.clone(),
-            cost_relation: self.cost_relation,
-            sub_types: self.sub_types.clone(),
-            has_no_effect: self.has_no_effect,
-            has_zero_power: self.has_zero_power,
-            artists: self.artists.clone(),
-            q: self.q.clone(),
-            format: self.format.clone(),
-            collection: self.collection.clone(),
-            sort: self.sort.clone(),
-            limit: self.limit,
-            cursor: None,
-            page: self.page,
-            refs: self.refs.clone(),
-            collector_numbers: self.collector_numbers.clone(),
-            with_families: false,
-            debug_bga_trigram: self.debug_bga_trigram,
-        })
-    }
-}
 
 #[derive(Debug, Serialize)]
 struct SearchIter {
@@ -313,17 +103,12 @@ fn respond_search(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
         .formats
         .as_ref()
         .is_some_and(|f| f.is_enabled());
-    let req = parse_request(
-        params,
-        snapshot.index.as_ref(),
-        &snapshot.formats,
-        formats_enabled,
-        &snapshot.collections,
-    )?;
+    let req = parse_request(params, &snapshot, formats_enabled)?;
 
     let unique = snapshot.index.as_ref();
     let nonunique = snapshot.nonunique.as_deref();
-    let (unique_bitmap, nonunique_bitmap) = search_bitmaps(&snapshot, &req)?;
+    let (unique_bitmap, nonunique_bitmap) =
+        search_bitmaps(&snapshot, &req).map_err(map_query_error)?;
 
     let nu_total = nonunique_bitmap.len();
     let u_total = unique_bitmap.len();
@@ -348,45 +133,18 @@ fn respond_search(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
         req.limit,
     );
 
-    let subtype_names = subtype_names_from_index(unique);
-    let need_unique_idgd = picked.iter().any(|item| matches!(item, PickedCard::Unique(_)));
-    let idgd_by_id: BTreeMap<u32, &IdGdCatalogEntry> = if need_unique_idgd {
-        unique
-            .idgd_catalog()
-            .entries
-            .iter()
-            .map(|e| (e.id_gd, e))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
-
     let mut cards = Vec::with_capacity(picked.len());
     for item in picked {
         match item {
             PickedCard::NonUnique(print_index) => {
-                if let Some(nu) = nonunique {
-                    if let Some(card) = nonunique_card_v2(
-                        nu,
-                        print_index,
-                        &snapshot.families,
-                        &subtype_names,
-                    ) {
-                        cards.push(SearchCard::NonUnique { card });
-                    }
+                if let Some(card) = snapshot.hydrate_nonunique(print_index) {
+                    cards.push(SearchCard::NonUnique { card });
                 }
             }
             PickedCard::Unique(card_index) => {
-                let mut card =
-                    card_v2_from_index(unique, card_index, &idgd_by_id, req.debug_bga_trigram)
-                        .map_err(map_query_error)?;
-                enrich_unique_card_v2(
-                    &mut card,
-                    card_index,
-                    unique,
-                    nonunique,
-                    &snapshot.formats,
-                );
+                let card = snapshot
+                    .hydrate_unique(card_index, req.debug_bga_trigram)
+                    .map_err(map_query_error)?;
                 cards.push(SearchCard::Unique { card });
             }
         }
@@ -409,35 +167,6 @@ fn respond_search(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
         },
         cards,
     }))
-}
-
-/// Matching cards of both branches for `req`: `(unique card indices, non-unique print indices)`.
-/// A branch excluded by `req` (see `unique_branch_excluded` / `nonunique_branch_excluded`) is empty.
-fn search_bitmaps(
-    snapshot: &QuerySnapshot,
-    req: &SearchRequest,
-) -> ApiResult<(RoaringBitmap, RoaringBitmap)> {
-    let nonunique_bitmap = if req.nonunique_branch_excluded() {
-        RoaringBitmap::new()
-    } else {
-        match snapshot.nonunique.as_deref() {
-            Some(nu) => build_nonunique_bitmap(nu, &snapshot.collections, req)?,
-            None => RoaringBitmap::new(),
-        }
-    };
-
-    let unique_bitmap = if req.unique_branch_excluded() {
-        RoaringBitmap::new()
-    } else {
-        build_unique_search_bitmap(
-            snapshot.index.as_ref(),
-            &snapshot.formats,
-            &snapshot.collections,
-            req,
-        )?
-    };
-
-    Ok((unique_bitmap, nonunique_bitmap))
 }
 
 /// `GET` / `POST /api/v2/search/facets`: for the same filters as `/api/v2/search`, how many cards
@@ -474,16 +203,11 @@ fn respond_facets(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
         .formats
         .as_ref()
         .is_some_and(|f| f.is_enabled());
-    let mut req = parse_request(
-        params,
-        snapshot.index.as_ref(),
-        &snapshot.formats,
-        formats_enabled,
-        &snapshot.collections,
-    )?;
+    let mut req = parse_request(params, &snapshot, formats_enabled)?;
     req.sub_types.clear();
 
-    let (unique_bitmap, nonunique_bitmap) = search_bitmaps(&snapshot, &req)?;
+    let (unique_bitmap, nonunique_bitmap) =
+        search_bitmaps(&snapshot, &req).map_err(map_query_error)?;
     let nonunique_subtypes = snapshot.nonunique.as_deref().map(|nu| &nu.subtype);
     Ok(Json(FacetsResponse {
         sub_types: count_by_value(
@@ -1115,13 +839,14 @@ fn window_across(
     (picked_first, picked_second)
 }
 
-fn parse_request(
+pub(crate) fn parse_request(
     params: &QueryMultiMap,
-    index: &UniquesIndex,
-    format_index: &FormatIndex,
+    snapshot: &QuerySnapshot,
     formats_enabled: bool,
-    collections: &CollectionStore,
 ) -> ApiResult<SearchRequest> {
+    let index = snapshot.index.as_ref();
+    let format_index = snapshot.formats.as_ref();
+    let collections = &snapshot.collections;
     let q = parse_q(params);
     let name = parse_name(params);
     let effect_text = parse_nonempty_param(params, &["effectText", "effect_text"]);
@@ -1139,7 +864,10 @@ fn parse_request(
             support_c: support_c.clone(),
             support_o: support_o.clone(),
         };
-        validate_idgd_types(index, &ability_filters)?;
+        snapshot
+            .effects
+            .validate_filters(index.id_gd_aliases(), &ability_filters)
+            .map_err(|e| bad_request(e.message()))?;
     }
 
     let factions = parse_factions_str(params)?;
@@ -1325,7 +1053,7 @@ fn parse_all_sets(params: &QueryMultiMap) -> ApiResult<Vec<String>> {
     let mut out = parse_sets(params)?;
     for s in collect_multi_values(params, &["cardSet[]", "cardSet", "edition[]", "edition"]) {
         let upper = s.trim().to_ascii_uppercase();
-        if !upper.is_empty() && !out.contains(&upper) {
+        if !upper.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(&upper)) {
             out.push(upper);
         }
     }
@@ -1428,428 +1156,19 @@ fn parse_variations(params: &QueryMultiMap) -> ApiResult<Vec<VariationKind>> {
     Ok(out)
 }
 
-fn parse_kind(params: &QueryMultiMap) -> ApiResult<KindFilter> {
+pub(crate) fn parse_kind(params: &QueryMultiMap) -> ApiResult<KindFilter> {
     match get_first(params, "kind") {
         Some(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
-            "all" | "both" => Ok(KindFilter::All),
+            "all" | "both" | "unified" => Ok(KindFilter::All),
             "unique" | "uniques" => Ok(KindFilter::UniqueOnly),
             "nonunique" | "non-unique" | "non_unique" | "nonuniques" => {
                 Ok(KindFilter::NonUniqueOnly)
             }
             _ => Err(bad_request(format!(
-                "invalid 'kind': expected all|unique|nonunique, got '{raw}'"
+                "invalid 'kind': expected all|unified|unique|nonunique, got '{raw}'"
             ))),
         },
         _ => Ok(KindFilter::All),
-    }
-}
-
-fn build_nonunique_bitmap(
-    nu: &NonUniqueQueryIndex,
-    collections: &CollectionStore,
-    req: &SearchRequest,
-) -> ApiResult<RoaringBitmap> {
-    let total = nu.total();
-    if total == 0 {
-        return Ok(RoaringBitmap::new());
-    }
-    let mut acc: Option<RoaringBitmap> = None;
-
-    if !req.factions.is_empty() {
-        let mut combined = RoaringBitmap::new();
-        for f in &req.factions {
-            if let Some(bmp) = nu.faction.get(f) {
-                combined |= bmp;
-            }
-        }
-        intersect(&mut acc, combined);
-    }
-
-    if !req.rarities.is_empty() {
-        let mut combined = RoaringBitmap::new();
-        for r in &req.rarities {
-            if r != "U" {
-                if let Some(bmp) = nu.rarity.get(r) {
-                    combined |= bmp;
-                }
-            }
-        }
-        intersect(&mut acc, combined);
-    }
-
-    if !req.sets.is_empty() {
-        let mut combined = RoaringBitmap::new();
-        for s in &req.sets {
-            if let Some(bmp) = nu.set.get(s.as_str()) {
-                combined |= bmp;
-            } else {
-                // Also support matching display set code (`BTG` -> `CORE`, etc.).
-                let upper = s.to_ascii_uppercase();
-                for (idx, meta) in nu.prints.iter().enumerate() {
-                    if meta.set.eq_ignore_ascii_case(&upper)
-                        || meta
-                            .set_code
-                            .as_deref()
-                            .is_some_and(|c| c.eq_ignore_ascii_case(&upper))
-                    {
-                        combined.insert(idx as u32);
-                    }
-                }
-            }
-        }
-        intersect(&mut acc, combined);
-    }
-
-    if !req.card_types.is_empty() {
-        let mut combined = RoaringBitmap::new();
-        for t in &req.card_types {
-            if let Some(bmp) = nu.card_type.get(t) {
-                combined |= bmp;
-            }
-        }
-        intersect(&mut acc, combined);
-    }
-
-    if !req.sub_types.is_empty() {
-        let mut combined = RoaringBitmap::new();
-        for st in &req.sub_types {
-            if let Some(bmp) = nu.subtype.get(st) {
-                combined |= bmp;
-            }
-        }
-        intersect(&mut acc, combined);
-    }
-
-    if !req.keywords.is_empty() {
-        let combined = match req.keyword_mode {
-            KeywordMode::Or => {
-                let mut u = RoaringBitmap::new();
-                for kw in &req.keywords {
-                    if let Some(bmp) = nu.keywords.get(kw) {
-                        u |= bmp;
-                    }
-                }
-                u
-            }
-            KeywordMode::And => {
-                let mut first: Option<RoaringBitmap> = None;
-                for kw in &req.keywords {
-                    let bmp = nu.keywords.get(kw).cloned().unwrap_or_default();
-                    intersect(&mut first, bmp);
-                }
-                first.unwrap_or_default()
-            }
-        };
-        intersect(&mut acc, combined);
-    }
-
-    if !req.products.is_empty() {
-        let mut combined = RoaringBitmap::new();
-        for p in &req.products {
-            if let Some(bmp) = nu.product.get(p) {
-                combined |= bmp;
-            }
-        }
-        intersect(&mut acc, combined);
-    }
-
-    if !req.variations.is_empty() {
-        // Variation = product letter (B/A/P), except the prints listed in
-        // `index_core::variation_overrides` (e.g. Kuraokami, Sofia: `P` but base cards).
-        let mut combined = RoaringBitmap::new();
-        for v in &req.variations {
-            match v {
-                VariationKind::Standard => combined |= nu.variation_standard(),
-                VariationKind::AltArt => combined |= nu.variation_alt_art(),
-                VariationKind::Promo => combined |= nu.variation_promo(),
-                VariationKind::Serialized => {
-                    if let Some(ser_bmp) = &nu.serialized {
-                        combined |= ser_bmp;
-                    }
-                }
-            }
-        }
-        intersect(&mut acc, combined);
-    }
-
-    if let Some(serialized) = req.serialized {
-        let empty = RoaringBitmap::new();
-        let ser_ref = nu.serialized.as_ref().unwrap_or(&empty);
-        intersect(&mut acc, bool_bitmap(serialized, ser_ref, total));
-    }
-
-    if let Some(family_id) = req.family {
-        intersect(
-            &mut acc,
-            nu.family
-                .get(&family_id.to_string())
-                .cloned()
-                .unwrap_or_default(),
-        );
-    }
-
-    if let Some(banned) = req.banned {
-        intersect(&mut acc, bool_bitmap(banned, &nu.banned, total));
-    }
-    if let Some(errated) = req.errated {
-        intersect(&mut acc, bool_bitmap(errated, &nu.errated, total));
-    }
-    if let Some(suspended) = req.suspended {
-        intersect(&mut acc, bool_bitmap(suspended, &nu.suspended, total));
-    }
-
-    if let Some(rel) = req.cost_relation {
-        let bmp = match rel {
-            CostRelation::Equal => &nu.cost_relations.equal,
-            CostRelation::MainHigher => &nu.cost_relations.main_higher,
-            CostRelation::RecallHigher => &nu.cost_relations.recall_higher,
-        };
-        intersect(&mut acc, bmp.clone());
-    }
-
-    if let Some(has_no_effect) = req.has_no_effect {
-        intersect(&mut acc, bool_bitmap(has_no_effect, &nu.has_no_effect, total));
-    }
-
-    if req.has_zero_power {
-        intersect(&mut acc, nu.bitmap_for_zero_power());
-    }
-
-    if !req.artists.is_empty() {
-        intersect(&mut acc, nu.bitmap_for_artists(&req.artists));
-    }
-
-    if let Some(id) = &req.collection {
-        if let Some(bitmaps) = collections.get(id) {
-            intersect(&mut acc, bitmaps.nonunique.clone());
-        }
-    }
-
-    if !req.refs.is_empty() {
-        let mut combined = RoaringBitmap::new();
-        for r in &req.refs {
-            if let Some(idx) = nu.resolve_reference(r) {
-                combined.insert(idx);
-            }
-        }
-        intersect(&mut acc, combined);
-    }
-
-    if !req.collector_numbers.is_empty() {
-        let mut combined = RoaringBitmap::new();
-        for cn in &req.collector_numbers {
-            let key = cn.trim().to_ascii_uppercase();
-            if let Some(list) = nu.collector_lookup.get(&key) {
-                for &idx in list {
-                    combined.insert(idx);
-                }
-            }
-        }
-        intersect(&mut acc, combined);
-    }
-
-    if let Some(q) = &req.q {
-        if !q.trim().is_empty() {
-            intersect(&mut acc, nu.bitmap_for_free_text(q));
-        }
-    }
-
-    if let Some(name) = &req.name {
-        if !name.trim().is_empty() {
-            intersect(&mut acc, nu.bitmap_for_name_or_ident(name));
-        }
-    }
-
-    if let Some(effect_text) = &req.effect_text {
-        intersect(&mut acc, nu.bitmap_for_effect_contains(effect_text));
-    }
-
-    for (predicate, field) in [
-        (&req.main_cost, "main_cost"),
-        (&req.recall_cost, "recall_cost"),
-        (&req.mountain_power, "mountain_power"),
-        (&req.ocean_power, "ocean_power"),
-        (&req.forest_power, "forest_power"),
-    ] {
-        if let Some(predicate) = predicate {
-            let buckets = nu.stats.get(field);
-            let bitmap = apply_cost_predicate(predicate, |value| {
-                buckets
-                    .and_then(|b| b.get(&value))
-                    .cloned()
-                    .unwrap_or_default()
-            });
-            intersect(&mut acc, bitmap);
-        }
-    }
-
-    Ok(acc.unwrap_or_else(|| {
-        let mut all = RoaringBitmap::new();
-        all.insert_range(0..total);
-        all
-    }))
-}
-
-fn build_unique_search_bitmap(
-    unique: &UniquesIndex,
-    format_index: &FormatIndex,
-    collections: &CollectionStore,
-    req: &SearchRequest,
-) -> ApiResult<RoaringBitmap> {
-    let Some(mut cards_req) = req.to_cards_request() else {
-        return Ok(RoaringBitmap::new());
-    };
-    cards_req.sort = None;
-    let mut bitmap =
-        build_bitmap(unique, format_index, collections, &cards_req).map_err(map_query_error)?;
-    let total_bit_span = unique.catalog().total_bit_span;
-    if let Some(banned) = req.banned {
-        bitmap &= bool_bitmap(banned, unique.banned(), total_bit_span);
-    }
-    if let Some(errated) = req.errated {
-        bitmap &= bool_bitmap(errated, unique.errated(), total_bit_span);
-    }
-    if let Some(suspended) = req.suspended {
-        bitmap &= bool_bitmap(suspended, unique.suspended(), total_bit_span);
-    }
-    if let Some(family_id) = req.family {
-        let mut fam_bmp = RoaringBitmap::new();
-        for family in &unique.catalog().families {
-            if family.card_family_id == Some(family_id) {
-                let end = family.start_bit.saturating_add(family.max_unique_id);
-                fam_bmp.insert_range(family.start_bit..end);
-            }
-        }
-        bitmap &= fam_bmp;
-    }
-    if !req.keywords.is_empty() {
-        bitmap &= unique_keyword_bitmap(unique, &req.keywords, req.keyword_mode);
-    }
-    Ok(bitmap)
-}
-
-fn unique_keyword_bitmap(
-    unique: &UniquesIndex,
-    keywords: &[String],
-    mode: KeywordMode,
-) -> RoaringBitmap {
-    let single_kw_bitmap = |canon: &str| -> RoaringBitmap {
-        if canon == "ECHO" {
-            let mut echo = RoaringBitmap::new();
-            for entry in &unique.idgd_catalog().entries {
-                if entry.ec.is_some() {
-                    if let Some(b) = unique.id_gd_per_line().get(&(entry.id_gd, EffectLine::Ec)) {
-                        echo |= b;
-                    }
-                }
-            }
-            return echo;
-        }
-        let mut matching_ids = Vec::new();
-        for entry in &unique.idgd_catalog().entries {
-            let Some(en) = entry.translations.get("en_US").map(|t| t.text.as_str()) else {
-                continue;
-            };
-            if text_has_canonical_keyword(en, canon) {
-                matching_ids.push(entry.id_gd);
-            }
-        }
-        let mut out = RoaringBitmap::new();
-        for id_gd in matching_ids {
-            if let Some(bmp) = unique.id_gd_whole().get(&id_gd) {
-                out |= bmp;
-            }
-        }
-        out
-    };
-
-    match mode {
-        KeywordMode::Or => {
-            let mut u = RoaringBitmap::new();
-            for kw in keywords {
-                u |= single_kw_bitmap(kw);
-            }
-            u
-        }
-        KeywordMode::And => {
-            let mut acc: Option<RoaringBitmap> = None;
-            for kw in keywords {
-                intersect(&mut acc, single_kw_bitmap(kw));
-            }
-            acc.unwrap_or_default()
-        }
-    }
-}
-
-fn intersect(acc: &mut Option<RoaringBitmap>, bitmap: RoaringBitmap) {
-    *acc = Some(match acc.take() {
-        Some(current) => current & bitmap,
-        None => bitmap,
-    });
-}
-
-fn text_has_canonical_keyword(text: &str, expected_canon: &str) -> bool {
-    let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
-            break;
-        };
-        let norm = after[..close].trim().replace(' ', "_");
-        if !norm.is_empty()
-            && norm
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        {
-            if let Some(canon) = canonical_keyword(&norm) {
-                if canon == expected_canon {
-                    return true;
-                }
-            }
-        }
-        rest = &after[close + 1..];
-    }
-    false
-}
-
-fn bool_bitmap(value: bool, flag_bitmap: &RoaringBitmap, total: u32) -> RoaringBitmap {
-    if value {
-        flag_bitmap.clone()
-    } else {
-        let mut all = RoaringBitmap::new();
-        all.insert_range(0..total);
-        all - flag_bitmap
-    }
-}
-
-fn apply_cost_predicate(
-    predicate: &CostPredicate,
-    get_bucket: impl Fn(u8) -> RoaringBitmap,
-) -> RoaringBitmap {
-    match predicate {
-        CostPredicate::Exact(value) => get_bucket(*value),
-        CostPredicate::AnyOf(values) => {
-            let mut acc = RoaringBitmap::new();
-            for value in values {
-                acc |= get_bucket(*value);
-            }
-            acc
-        }
-        CostPredicate::RangeBounds(bounds) => {
-            let mut acc = RoaringBitmap::new();
-            for candidate in 0u8..16 {
-                let matches = bounds.iter().all(|(op, value)| match op {
-                    CompareOp::Gt => candidate > *value,
-                    CompareOp::Gte => candidate >= *value,
-                    CompareOp::Lt => candidate < *value,
-                    CompareOp::Lte => candidate <= *value,
-                });
-                if matches {
-                    acc |= get_bucket(candidate);
-                }
-            }
-            acc
-        }
     }
 }
 
@@ -1905,29 +1224,5 @@ mod tests {
         let default = window_across(&first, &second, 0, 10);
         let page_one = window_across(&first, &second, (1u32.saturating_sub(1) as u64) * 10, 10);
         assert_eq!(default, page_one);
-    }
-
-    #[test]
-    fn bracket_keyword_matching_avoids_prose_false_positives() {
-        assert!(!super::text_has_canonical_keyword(
-            "{D} Boost target.",
-            "BOOSTED"
-        ));
-        assert!(super::text_has_canonical_keyword(
-            "[BOOSTED].",
-            "BOOSTED"
-        ));
-        assert!(super::text_has_canonical_keyword(
-            "[AFTER_YOU].",
-            "AFTER_YOU"
-        ));
-        assert!(super::text_has_canonical_keyword(
-            "[AFTER YOU].",
-            "AFTER_YOU"
-        ));
-        assert!(super::text_has_canonical_keyword(
-            "[TOUGH 1].",
-            "TOUGH"
-        ));
     }
 }

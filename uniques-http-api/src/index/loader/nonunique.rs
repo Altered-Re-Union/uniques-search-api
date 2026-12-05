@@ -13,7 +13,8 @@ use anyhow::Result;
 use index_core::artist_credits::{normalize_wanted_artists, ArtistCredits};
 use index_core::family_catalog::FamilyCatalogEntry;
 use index_core::nonunique::{
-    CompactNonUniqueFields, CompactNonUniqueView, NonUniqueCatalog, NonUniquePrintMeta,
+    CompactNonUniqueFields, CompactNonUniqueView, NonUniqueCatalog, NonUniqueIdGdCatalog,
+    NonUniqueIdGdEntry, NonUniquePrintMeta,
 };
 use roaring::RoaringBitmap;
 
@@ -37,6 +38,8 @@ pub struct NonUniqueCostRelationBitmaps {
     pub main_higher: RoaringBitmap,
     pub recall_higher: RoaringBitmap,
 }
+
+pub type NonUniqueEffectLine = index_core::nonunique::NonUniqueLineKey;
 
 #[derive(Debug, Clone, Default)]
 pub struct NonUniqueSortIndex {
@@ -92,6 +95,15 @@ pub struct NonUniqueQueryIndex {
     /// Printed artist credit -> searchable names, shared with the unique index (see
     /// `bind_artist_credits`).
     pub artist_credits: Arc<ArtistCredits>,
+    /// Positive `idGd` fragments referenced by non-unique prints (`nonunique/idgd_catalog.json`).
+    pub idgd_catalog: Vec<NonUniqueIdGdEntry>,
+    pub idgd_by_id: BTreeMap<u32, usize>,
+    pub id_gd_whole: BTreeMap<u32, RoaringBitmap>,
+    pub id_gd_per_line: BTreeMap<(u32, NonUniqueEffectLine), RoaringBitmap>,
+    /// Highest 1-based main effect line number seen across non-unique prints (at least 3).
+    pub max_main_lines: u8,
+    /// Localized keyword display texts (`nonunique/keywords.json`: `keyword_ref -> locale -> text`).
+    pub keywords_i18n: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl NonUniqueQueryIndex {
@@ -257,10 +269,61 @@ impl NonUniqueQueryIndex {
         ref_matches || col_matches
     }
 
-    fn all_prints(&self) -> RoaringBitmap {
+    pub fn all_prints(&self) -> RoaringBitmap {
         let mut out = RoaringBitmap::new();
         out.insert_range(0..self.total());
         out
+    }
+
+    /// Derive distinct card types per raw non-unique `idGd` directly from loaded bitmaps so
+    /// prebuilt indexes without persisted `card_types` still report exact card types.
+    pub fn derive_card_types_by_idgd(&self) -> BTreeMap<u32, Vec<String>> {
+        let mut nu_card_types = BTreeMap::new();
+        if self.card_type.is_empty() {
+            return nu_card_types;
+        }
+        for (&raw_id, id_bmp) in &self.id_gd_whole {
+            let types: Vec<String> = self
+                .card_type
+                .iter()
+                .filter(|(_, ct_bmp)| !id_bmp.is_disjoint(ct_bmp))
+                .map(|(ct, _)| ct.clone())
+                .collect();
+            if !types.is_empty() {
+                nu_card_types.insert(raw_id, types);
+            }
+        }
+        nu_card_types
+    }
+
+    /// Resolve a set reference or display code (`CORE`, `BTG`, etc.) to a bitmap of prints.
+    pub fn set_bitmap_for_code(&self, code: &str) -> RoaringBitmap {
+        let upper = code.to_ascii_uppercase();
+        if let Some(bmp) = self.set.get(code).or_else(|| self.set.get(upper.as_str())) {
+            return bmp.clone();
+        }
+        let mut combined = RoaringBitmap::new();
+        let mut matched_set_bitmap = false;
+        for set_ref in index_core::set_code::references_for_display_code(&upper) {
+            if let Some(bmp) = self.set.get(set_ref) {
+                combined |= bmp;
+                matched_set_bitmap = true;
+            }
+        }
+        if !matched_set_bitmap {
+            // Fallback scan of print metadata when display code aliases are outside KNOWN_SETS.
+            for (idx, meta) in self.prints.iter().enumerate() {
+                if meta.set.eq_ignore_ascii_case(&upper)
+                    || meta
+                        .set_code
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&upper))
+                {
+                    combined.insert(idx as u32);
+                }
+            }
+        }
+        combined
     }
 
     fn bitmap_where(&self, mut pred: impl FnMut(usize) -> bool) -> RoaringBitmap {
@@ -387,6 +450,58 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
     let sort_index =
         build_nonunique_sort_index(&catalog, &prints, &normalized_names, &empty_families);
 
+    let idgd_catalog_file: NonUniqueIdGdCatalog = if storage.has_file("nonunique/idgd_catalog.json") {
+        read_json(storage, "nonunique/idgd_catalog.json")?
+    } else {
+        NonUniqueIdGdCatalog::default()
+    };
+    let idgd_catalog = idgd_catalog_file.entries;
+    let mut idgd_by_id = BTreeMap::new();
+    let mut id_gd_whole = BTreeMap::new();
+    let mut id_gd_per_line = BTreeMap::new();
+    let mut max_main_lines: u8 = 3;
+
+    for (idx, entry) in idgd_catalog.iter().enumerate() {
+        idgd_by_id.insert(entry.id_gd, idx);
+        let whole_rel = format!("nonunique/id_gd/{}.roar", entry.id_gd);
+        if storage.has_file(&whole_rel) {
+            let bmp = read_roar(storage, &whole_rel)?;
+            if !bmp.is_empty() {
+                id_gd_whole.insert(entry.id_gd, bmp);
+            }
+        }
+        for &line in &entry.main_lines {
+            if line > max_main_lines {
+                max_main_lines = line;
+            }
+            let line_key = NonUniqueEffectLine::Main(line);
+            let rel = format!("nonunique/id_gd/{}_{}.roar", entry.id_gd, line_key.suffix());
+            if storage.has_file(&rel) {
+                let bmp = read_roar(storage, &rel)?;
+                if !bmp.is_empty() {
+                    id_gd_per_line.insert((entry.id_gd, line_key), bmp);
+                }
+            }
+        }
+        if entry.is_echo {
+            let line_key = NonUniqueEffectLine::Echo;
+            let rel = format!("nonunique/id_gd/{}_{}.roar", entry.id_gd, line_key.suffix());
+            if storage.has_file(&rel) {
+                let bmp = read_roar(storage, &rel)?;
+                if !bmp.is_empty() {
+                    id_gd_per_line.insert((entry.id_gd, line_key), bmp);
+                }
+            }
+        }
+    }
+
+    let keywords_i18n: BTreeMap<String, BTreeMap<String, String>> =
+        if storage.has_file("nonunique/keywords.json") {
+            read_json(storage, "nonunique/keywords.json")?
+        } else {
+            BTreeMap::new()
+        };
+
     Ok(Some(NonUniqueQueryIndex {
         catalog,
         cards,
@@ -416,6 +531,12 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
         name_search_keys,
         sort_index,
         artist_credits: Default::default(),
+        idgd_catalog,
+        idgd_by_id,
+        id_gd_whole,
+        id_gd_per_line,
+        max_main_lines,
+        keywords_i18n,
     }))
 }
 

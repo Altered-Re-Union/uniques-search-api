@@ -12,20 +12,16 @@ use crate::progress::{BuildProgress, DiscoveryProgress, WriteProgress};
 use crate::stat_index::{StatIndex, StatIndexBuilder};
 use crate::status_index::StatusFlagsBuilder;
 use anyhow::Result;
+use crate::schema::IndexManifest;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize)]
 pub struct Manifest {
-    pub version: u32,
-    pub set: String,
+    #[serde(flatten)]
+    pub manifest: IndexManifest,
     pub root: String,
-    pub built_at_secs: u64,
-    pub card_count: u32,
-    pub id_gd_count: usize,
-    pub total_bit_span: u32,
-    pub family_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_limit: Option<usize>,
 }
@@ -192,9 +188,9 @@ pub fn build(
 
 /// Build a unique-card index from a [`CardsDataSet`] checkout instead of Equinox JSON.
 ///
-/// Per [`cli-indexer/plans/15-cardsdata-csv-ingestion.md`], `cardsdata_root` is a `CardsData`
-/// checkout (`data/csv/...` under it), not the `json/<SET>/...` layout `build()` expects. This
-/// reuses `apply_card_index` / `write_index_outputs` unchanged — only card *loading* differs.
+/// `cardsdata_root` is a `CardsData` checkout (`data/csv/...` under it), not the `json/<SET>/...`
+/// layout `build()` expects. This reuses `apply_card_index` / `write_index_outputs` unchanged —
+/// only card *loading* differs.
 ///
 /// `options.profile` has no effect yet: per-file read/parse timings don't apply to CSV ingestion
 /// (the whole dataset is parsed up front by `CardsDataSet::load`, not per card).
@@ -283,9 +279,8 @@ pub fn build_from_cardsdata(
 
     write_progress.finish();
 
-    // Global (not per-set) family catalog, written alongside this set's own files — see
-    // cli-indexer/plans/23-family-catalog.md. Idempotent with build-nonunique's own write of the
-    // same content to the same path.
+    // Global (not per-set) family catalog, written alongside this set's own files. Idempotent
+    // with build-nonunique's own write of the same content to the same path.
     crate::family_catalog::build_family_catalog(cardsdata_root)?
         .save(&set_out.join("families.json"))?;
     // Same for the artist credit -> searchable names mapping (`artist_credits.json`).
@@ -438,18 +433,21 @@ fn write_index_outputs(
         .unwrap_or(0);
 
     let manifest = Manifest {
-        version: 1,
-        set: set.to_string(),
+        manifest: IndexManifest {
+            version: 1,
+            set: set.to_string(),
+            kind: None,
+            built_at_secs,
+            card_count: catalog.total_cards_indexed(),
+            id_gd_count: bitmaps.len() as u64,
+            total_bit_span: catalog.total_bit_span,
+            family_count: catalog.families.len() as u64,
+        },
         root: dataset_root
             .canonicalize()
             .unwrap_or_else(|_| dataset_root.to_path_buf())
             .display()
             .to_string(),
-        built_at_secs,
-        card_count: catalog.total_cards_indexed(),
-        id_gd_count: bitmaps.len(),
-        total_bit_span: catalog.total_bit_span,
-        family_count: catalog.families.len(),
         file_limit: limit,
     };
     let manifest_text = serde_json::to_string_pretty(&manifest)?;

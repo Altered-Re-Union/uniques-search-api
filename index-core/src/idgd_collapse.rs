@@ -190,36 +190,40 @@ pub fn remap_cards_bin_file(path: &Path, remap: &BTreeMap<u32, u32>) -> Result<(
         ));
     }
 
-    let record_count = (len / RECORD_SIZE as u64) as usize;
-    let mut buf = [0u8; RECORD_SIZE];
+    const CHUNK_RECORDS: usize = (1024 * 1024) / RECORD_SIZE; // ~1 MiB aligned to RECORD_SIZE
+    let mut chunk = vec![0u8; CHUNK_RECORDS * RECORD_SIZE];
+    let mut offset: u64 = 0;
 
-    for idx in 0..record_count {
-        let offset = (idx as u64) * RECORD_SIZE as u64;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut buf)?;
-
-        let mut fields = crate::compact::decode_record(&buf);
-        remap_id_gd_fields(&mut fields, remap);
-        buf = crate::compact::encode_record(&fields);
+    while offset < len {
+        let remaining = (len - offset) as usize;
+        let to_read = remaining.min(chunk.len());
+        let slice = &mut chunk[..to_read];
 
         file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&buf)?;
+        file.read_exact(slice)?;
+
+        let mut modified = false;
+        for rec in slice.chunks_exact_mut(RECORD_SIZE) {
+            let mut arr = [0u8; RECORD_SIZE];
+            arr.copy_from_slice(rec);
+            let mut fields = crate::compact::decode_record(&arr);
+            let before = fields;
+            remap_id_gd_fields(&mut fields, remap);
+            if fields != before {
+                rec.copy_from_slice(&crate::compact::encode_record(&fields));
+                modified = true;
+            }
+        }
+
+        if modified {
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(slice)?;
+        }
+
+        offset += to_read as u64;
     }
 
     Ok(())
-}
-
-fn load_bitmap(path: &Path) -> Result<RoaringBitmap> {
-    let bytes = fs::read(path)?;
-    Ok(RoaringBitmap::deserialize_from(&bytes[..])?)
-}
-
-fn write_bitmap(path: &Path, bitmap: &RoaringBitmap) -> Result<u64> {
-    let mut bytes = Vec::new();
-    bitmap.serialize_into(&mut bytes)?;
-    let len = bytes.len() as u64;
-    fs::write(path, bytes)?;
-    Ok(len)
 }
 
 /// Collapse duplicate-text idGd bitmaps on disk after merge; returns merge-time remap.
@@ -258,15 +262,15 @@ pub fn collapse_merged_id_gd_on_disk(
 
         let alias_whole = id_gd_dir.join(format!("{alias}.roar"));
         if alias_whole.exists() {
-            let alias_bmp = load_bitmap(&alias_whole)?;
+            let alias_bmp = crate::roar_io::read_roar(&alias_whole)?;
             let canonical_whole = id_gd_dir.join(format!("{canonical}.roar"));
             let mut canonical_bmp = if canonical_whole.exists() {
-                load_bitmap(&canonical_whole)?
+                crate::roar_io::read_roar(&canonical_whole)?
             } else {
                 RoaringBitmap::new()
             };
             canonical_bmp |= alias_bmp;
-            let bytes = write_bitmap(&canonical_whole, &canonical_bmp)?;
+            let bytes = crate::roar_io::write_roar(&canonical_whole, &canonical_bmp)?;
             sizes.insert(canonical, bytes);
             let _ = fs::remove_file(&alias_whole);
         }
@@ -277,15 +281,15 @@ pub fn collapse_merged_id_gd_on_disk(
             if !alias_path.exists() {
                 continue;
             }
-            let alias_bmp = load_bitmap(&alias_path)?;
+            let alias_bmp = crate::roar_io::read_roar(&alias_path)?;
             let canonical_path = id_gd_dir.join(format!("{canonical}_{}.roar", line.suffix()));
             let mut canonical_bmp = if canonical_path.exists() {
-                load_bitmap(&canonical_path)?
+                crate::roar_io::read_roar(&canonical_path)?
             } else {
                 RoaringBitmap::new()
             };
             canonical_bmp |= alias_bmp;
-            write_bitmap(&canonical_path, &canonical_bmp)?;
+            crate::roar_io::write_roar(&canonical_path, &canonical_bmp)?;
             let _ = fs::remove_file(&alias_path);
         }
 
@@ -392,7 +396,7 @@ pub fn write_idgd_catalog(
                 )
             });
         let bmp_path = id_gd_dir.join(format!("{id_gd}.roar"));
-        let bmp = load_bitmap(&bmp_path)?;
+        let bmp = crate::roar_io::read_roar(&bmp_path)?;
 
         let line_meta = |line: EffectLine| -> Result<Option<BitmapMeta>> {
             let file = format!("{id_gd}_{}.roar", line.suffix());
@@ -400,7 +404,7 @@ pub fn write_idgd_catalog(
             if !path.exists() {
                 return Ok(None);
             }
-            let bmp = load_bitmap(&path)?;
+            let bmp = crate::roar_io::read_roar(&path)?;
             if bmp.is_empty() {
                 return Ok(None);
             }

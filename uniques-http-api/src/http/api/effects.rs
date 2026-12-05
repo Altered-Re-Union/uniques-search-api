@@ -1,6 +1,6 @@
 mod filtered;
 mod handlers;
-mod list;
+pub(crate) mod list;
 mod models;
 
 use axum::{routing::get, Router};

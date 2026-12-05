@@ -65,8 +65,8 @@ impl Default for CollectionsSettings {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CardsSettings {
-    /// Max POST body size for `POST /api/v2/cards` (same params as `GET`, carried in the body);
-    /// `0` keeps Axum's default (2 MiB). See `uniques-http-api/plans/25-post-cards-endpoint.md`.
+    /// Max POST body size for `POST /api/v2/cards` and `POST /api/v2/search` (same params as
+    /// `GET`, carried in the body); `0` keeps Axum's default (2 MiB).
     #[serde(default)]
     pub max_post_payload_bytes: u64,
 }

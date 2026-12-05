@@ -3,23 +3,34 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-use index_core::bitmap::EffectLine;
+use crate::http::api::cards::parse::{parse_match_count, parse_query_multimap};
+use crate::http::api::error::{bad_request, map_query_error, ApiResult};
+use crate::http::api::search::{parse_kind, parse_request as parse_search_request};
+use crate::http::ServerState;
+use crate::index::{search_bitmaps, KindFilter};
+use crate::index::unified_effects::{ReachableIdGdQuery, Region};
 
-use crate::http::api::cards::parse::{parse_query_multimap, parse_request};
-use crate::http::api::error::{bad_request, ApiResult};
-use crate::http::{IndexSnapshot, ServerState};
-use crate::index::build_bitmap;
+use super::filtered::{other_two_buckets, parse_editing};
+use super::models::EffectsFilteredResponse;
 
-use super::filtered::{other_two_buckets, parse_editing, union_on_line, MAIN_LINES, SUPPORT_LINES};
-use super::models::{EffectsFilteredResponse, Region};
-
-pub async fn get_effects_v2(IndexSnapshot(index): IndexSnapshot) -> Response {
-    (
+pub async fn get_effects_v2(
+    State(server): State<ServerState>,
+    RawQuery(query): RawQuery,
+) -> ApiResult<Response> {
+    let params = parse_query_multimap(query.as_deref())?;
+    let scope = parse_kind(&params)?;
+    let snapshot = server.app.snapshot();
+    let body = match scope {
+        KindFilter::UniqueOnly => snapshot.index.effects_body().as_ref().clone(),
+        KindFilter::NonUniqueOnly => snapshot.effects.nonunique_effects_body().as_ref().clone(),
+        KindFilter::All => snapshot.effects.effects_body().as_ref().clone(),
+    };
+    Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
-        index.effects_body().as_ref().clone(),
+        body,
     )
-        .into_response()
+        .into_response())
 }
 
 pub async fn get_effects_filtered(
@@ -28,8 +39,6 @@ pub async fn get_effects_filtered(
 ) -> ApiResult<Json<EffectsFilteredResponse>> {
     let params = parse_query_multimap(query.as_deref())?;
     let snapshot = server.app.snapshot();
-    let index = snapshot.index.as_ref();
-    let formats = snapshot.formats.as_ref();
     let formats_enabled = server
         .settings
         .formats
@@ -51,85 +60,55 @@ pub async fn get_effects_filtered(
 
     let (part, region) = parse_editing(editing)?;
 
-    // Full current filter state (validates idGd types, including the edited group).
-    let collections = &snapshot.collections;
-    let req = parse_request(index, formats, formats_enabled, collections, &params)?;
+    let req = parse_search_request(&params, &snapshot, formats_enabled)?;
 
     // Co-constraints = the edited group's other two boxes (the edited part is ignored).
-    let (co1, co2) = match region {
-        Region::Main(n) => match req.filters.effects.iter().find(|s| s.index == n) {
-            Some(slot) => other_two_buckets(part, &slot.t, &slot.c, &slot.o),
-            None => (Vec::new(), Vec::new()),
-        },
-        Region::Support => other_two_buckets(
-            part,
-            &req.filters.support_t,
-            &req.filters.support_c,
-            &req.filters.support_o,
+    let ((co1, co2), min_matches) = match region {
+        Region::Main(n) => {
+            let slot = req.effects.iter().find(|s| s.index == n);
+            let mc_key = format!("effect[{n}][matchCount]");
+            let min_m = match slot {
+                Some(s) => s.match_count.max(1) as usize,
+                None if params.contains_key(&mc_key) => {
+                    parse_match_count(&params, &mc_key)?.max(1) as usize
+                }
+                None => 1,
+            };
+            let buckets = match slot {
+                Some(s) => other_two_buckets(part, &s.t, &s.c, &s.o),
+                None => (Vec::new(), Vec::new()),
+            };
+            (buckets, min_m)
+        }
+        Region::Support => (
+            other_two_buckets(part, &req.support_t, &req.support_c, &req.support_o),
+            1,
         ),
     };
 
-    // Base = the reduced search space with the edited group removed (exact, by index).
+    // Base = the reduced search space (both unique + non-unique) with the edited group removed.
     let mut base_req = req.clone();
     match region {
-        Region::Main(n) => base_req.filters.effects.retain(|s| s.index != n),
+        Region::Main(n) => base_req.effects.retain(|s| s.index != n),
         Region::Support => {
-            base_req.filters.support_t.clear();
-            base_req.filters.support_c.clear();
-            base_req.filters.support_o.clear();
+            base_req.support_t.clear();
+            base_req.support_c.clear();
+            base_req.support_o.clear();
         }
     }
-    let base = build_bitmap(index, formats, collections, &base_req)
-        .map_err(crate::http::api::error::map_query_error)?;
+    let (unique_base, nonunique_base) =
+        search_bitmaps(&snapshot, &base_req).map_err(map_query_error)?;
 
-    let lines: &[EffectLine] = match region {
-        Region::Main(_) => &MAIN_LINES,
-        Region::Support => &SUPPORT_LINES,
-    };
-
-    // Per-line partial: Base intersected with the group's other boxes on that same line.
-    let mut partials = Vec::new();
-    for &line in lines {
-        let mut pl = base.clone();
-        if pl.is_empty() {
-            break;
-        }
-        if !co1.is_empty() {
-            pl &= union_on_line(&index, line, &co1);
-            if pl.is_empty() {
-                continue;
-            }
-        }
-        if !co2.is_empty() {
-            pl &= union_on_line(&index, line, &co2);
-            if pl.is_empty() {
-                continue;
-            }
-        }
-        partials.push((line, pl));
-    }
-
-    // A candidate of the edited part's type is reachable iff it shares at least one card with the
-    // partial on some line (same-line co-occurrence with the group's other boxes).
-    let element_type = part.element_type();
-    let mut id_gds: Vec<u32> = Vec::new();
-    if !partials.is_empty() {
-        for entry in &index.idgd_catalog().entries {
-            if entry.element_type != element_type {
-                continue;
-            }
-            let id = entry.id_gd;
-            for (line, pl) in &partials {
-                if let Some(bm) = index.id_gd_per_line().get(&(id, *line)) {
-                    if !pl.is_disjoint(bm) {
-                        id_gds.push(id);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    id_gds.sort_unstable();
+    let id_gds = snapshot.effects.reachable_id_gds(&ReachableIdGdQuery {
+        unique: snapshot.index.as_ref(),
+        unique_base: &unique_base,
+        nonunique_base: &nonunique_base,
+        part,
+        region,
+        co1: &co1,
+        co2: &co2,
+        min_matches,
+    });
 
     Ok(Json(EffectsFilteredResponse {
         editing: editing.to_string(),
