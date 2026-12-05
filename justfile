@@ -15,16 +15,16 @@ default:
     @just --list
 
 
-# Build and run the HTTP API (release; loads uniques-http-api/.env.local).
+# Build and run the HTTP API (release; loads config/local.toml and optional uniques-http-api/.env.local).
 [group('1-run')]
 api:
     cargo run -p uniques-http-api --release
 
-# Run the demo UI dev server (Vite; expects API at uniques-http-api/.env.local).
+# Run the demo UI dev server (Vite; proxies API calls to http://127.0.0.1:8234 by default).
 [group('1-run'), unix]
 demo-ui:
     cd demo-ui && npm run dev
-# Run the demo UI dev server (Vite; expects API at uniques-http-api/.env.local).
+# Run the demo UI dev server (Vite; proxies API calls to http://127.0.0.1:8234 by default).
 [group('1-run'), windows]
 demo-ui:
     Set-Location demo-ui; npm run dev
@@ -137,7 +137,7 @@ publish-index prefix="index":
     python -c "import json; ao='{{prefix}}/full_index.tar.zst'; m=json.load(open('build/full_index/ALL_SETS/manifest.json')); json.dump({'version': m['built_at_secs'], 'archive_object': ao}, open('build/version.json','w'))"
     gsutil cp build/version.json "gs://$($env:GCS_INDEX_BUCKET)/{{prefix}}/version.json"
 
-# Build the Cloud Run Docker image (requires build/full_index/ALL_SETS on disk).
+# Build the Cloud Run Docker image (requires deployment/production.toml; index is not embedded).
 [group('4-production')]
 docker:
     docker build -t uniques-http-api .

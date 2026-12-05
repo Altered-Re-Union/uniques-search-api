@@ -75,7 +75,7 @@ pub enum Command {
         #[arg(long)]
         profile: bool,
         /// Collapse idGd entries that share the same element type and effect text (default: true).
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         merge_duplicated_abilities: bool,
     },
     /// Build a non-unique index from a CardsData checkout (`nonunique/` directory plus shared
@@ -148,7 +148,7 @@ pub enum Command {
         #[arg(long)]
         out: PathBuf,
         /// Collapse idGd entries that share the same element type and effect text (default: true).
-        #[arg(long, default_value_t = true)]
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         merge_duplicated_abilities: bool,
     },
     /// Find missing cards in gap-suspect families (max_unique_id != card_count).
@@ -470,4 +470,72 @@ fn print_effect_card(card: &query::EffectCard) {
         println!("{line}");
     }
     println!("-----------------");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_duplicated_abilities_accepts_explicit_false_and_defaults_true() {
+        let build_default = Cli::try_parse_from([
+            "cli-indexer",
+            "build",
+            "--root",
+            "r",
+            "--set",
+            "CORE",
+            "--out",
+            "o",
+        ])
+        .unwrap();
+        match build_default.command {
+            Command::Build {
+                merge_duplicated_abilities,
+                ..
+            } => assert!(merge_duplicated_abilities),
+            _ => panic!("unexpected command variant"),
+        }
+
+        let build_false = Cli::try_parse_from([
+            "cli-indexer",
+            "build",
+            "--root",
+            "r",
+            "--set",
+            "CORE",
+            "--out",
+            "o",
+            "--merge-duplicated-abilities=false",
+        ])
+        .unwrap();
+        match build_false.command {
+            Command::Build {
+                merge_duplicated_abilities,
+                ..
+            } => assert!(!merge_duplicated_abilities),
+            _ => panic!("unexpected command variant"),
+        }
+
+        let merge_false = Cli::try_parse_from([
+            "cli-indexer",
+            "merge",
+            "--index-dir",
+            "i",
+            "--sets",
+            "CORE,ALIZE",
+            "--out",
+            "o",
+            "--merge-duplicated-abilities",
+            "false",
+        ])
+        .unwrap();
+        match merge_false.command {
+            Command::Merge {
+                merge_duplicated_abilities,
+                ..
+            } => assert!(!merge_duplicated_abilities),
+            _ => panic!("unexpected command variant"),
+        }
+    }
 }

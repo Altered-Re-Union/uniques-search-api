@@ -263,3 +263,24 @@ async fn artist_filters_effect_suggestions() {
     assert_eq!(status, 200);
     assert!(ids(&body).is_empty());
 }
+
+#[tokio::test]
+async fn effect_mode_or_does_not_restrict_sibling_main_slot_while_keeping_support() {
+    // Under effectMode=or, slot 0 (T1) must NOT narrow reachable triggers for slot 1 -> both T1 & T7.
+    let (status, body) = call(
+        test_server(),
+        "effect%5B0%5D%5Bt%5D=1&effectMode=or&editing=trigger:1",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(ids(&body), vec![1, 7]);
+
+    // Support remains AND'd with main slots: only card 2 has Ec O3 (with main trigger T7).
+    let (status, body) = call(
+        test_server(),
+        "effect%5B0%5D%5Bt%5D=1&support%5Bo%5D=3&effectMode=or&editing=trigger:1",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(ids(&body), vec![7]);
+}

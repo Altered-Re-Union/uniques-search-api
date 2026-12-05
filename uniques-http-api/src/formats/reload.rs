@@ -47,15 +47,20 @@ async fn formats_reload_tick(state: &Arc<AppState>, settings: &Settings) -> anyh
     let settings = formats_settings.clone();
     let index = Arc::clone(&current.index);
     let nonunique = current.nonunique.clone();
+    let expected_index = Arc::clone(&current.index);
+    let expected_nonunique = current.nonunique.clone();
     let state = Arc::clone(state);
 
-    let expected_built_at_secs = current.index.manifest.built_at_secs;
     let new_formats = tokio::task::spawn_blocking(move || {
         load_format_index(index.as_ref(), nonunique.as_deref(), &settings)
     })
     .await?;
 
-    if state.swap_formats_if_same_index(expected_built_at_secs, Arc::new(new_formats)) {
+    if state.swap_formats_if_same_index(
+        &expected_index,
+        expected_nonunique.as_ref(),
+        Arc::new(new_formats),
+    ) {
         eprintln!("formats hot-reloaded");
     } else {
         eprintln!("formats hot-reload skipped: index reloaded concurrently");

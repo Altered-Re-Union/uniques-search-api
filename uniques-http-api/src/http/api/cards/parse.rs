@@ -1,19 +1,28 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use url::form_urlencoded;
 
 use index_core::faction_index::Faction;
 
-use crate::collections::CollectionStore;
+use crate::collections::{validate_collection_id, CollectionBitmaps, CollectionStore};
 use crate::formats::{FormatIndex, FormatResolveError};
 use crate::http::api::error::{bad_request, collection_not_loaded, internal_server_error, ApiResult};
-use crate::collections::validate_collection_id;
+use crate::index::text_search::SearchQuery;
 use crate::index::UniquesIndex;
 use super::models::{
     AbilityFilters, CardsRequest, CardsSort, CompareOp, CostPredicate, CostRelation,
     EffectCombineMode, EffectSlotFilter, IdGdSelector, SortDir, SortField,
 };
 
+/// Upper bounds protecting query parsing and bitmap evaluation against abusive `POST`/`GET`
+/// requests with huge numbers of `effect[N]` slots, bucket IDs, or text terms. Batch `ref[]` and
+/// `collectorNumber[]` lists remain bounded only by the HTTP body limit.
+pub(crate) const MAX_EFFECT_SLOTS: usize = 32;
+pub(crate) const MAX_IDS_PER_BUCKET: usize = 256;
+pub(crate) const MAX_TEXT_QUERY_CHARS: usize = 512;
+pub(crate) const MAX_TEXT_QUERY_TERMS: usize = 32;
+pub(crate) const UNIQUE_MAX_MAIN_LINES: u8 = 3;
 
 pub(crate) type QueryMultiMap = HashMap<String, Vec<String>>;
 
@@ -25,7 +34,7 @@ pub(crate) fn parse_query_multimap(query: Option<&str>) -> ApiResult<QueryMultiM
 
     for (k, v) in form_urlencoded::parse(query.as_bytes()) {
         out.entry(k.into_owned())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(v.into_owned());
     }
     Ok(out)
@@ -35,8 +44,54 @@ pub(crate) fn get_first<'a>(params: &'a QueryMultiMap, key: &str) -> Option<&'a 
     params.get(key)?.first().map(|s| s.as_str())
 }
 
+pub(crate) fn get_first_nonempty<'a>(params: &'a QueryMultiMap, key: &str) -> Option<&'a str> {
+    params
+        .get(key)?
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+}
+
 pub(crate) fn has_any(params: &QueryMultiMap, key: &str) -> bool {
     params.get(key).is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()))
+}
+
+/// Parse the `debug_bga_trigram` query flag consistently across `/api/v2/card/{ref}`,
+/// `/api/v2/cards`, and `/api/v2/search`:
+/// - absent -> `false`
+/// - bare (`?debug_bga_trigram` or `?debug_bga_trigram=`) -> `true`
+/// - explicit `"false"` or `"0"` (case-insensitive, last non-empty value wins) -> `false`
+/// - any other value (`"true"`, `"1"`, ...) -> `true`
+pub(crate) fn parse_debug_bga_trigram(params: &QueryMultiMap) -> bool {
+    let Some(values) = params.get("debug_bga_trigram") else {
+        return false;
+    };
+    let last_nonempty = values
+        .iter()
+        .rev()
+        .map(|v| v.trim())
+        .find(|v| !v.is_empty());
+    match last_nonempty {
+        None => true,
+        Some(v) => !v.eq_ignore_ascii_case("false") && v != "0",
+    }
+}
+
+pub(crate) fn validate_text_query(field: &str, trimmed: &str) -> ApiResult<()> {
+    let char_len = trimmed.chars().count();
+    if char_len > MAX_TEXT_QUERY_CHARS {
+        return Err(bad_request(format!(
+            "parameter '{field}' exceeds maximum length of {MAX_TEXT_QUERY_CHARS} characters"
+        )));
+    }
+    if let Some(parsed) = SearchQuery::parse(trimmed) {
+        if parsed.terms().len() > MAX_TEXT_QUERY_TERMS {
+            return Err(bad_request(format!(
+                "parameter '{field}' exceeds maximum of {MAX_TEXT_QUERY_TERMS} search terms"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_collection(params: &QueryMultiMap) -> Option<String> {
@@ -58,18 +113,18 @@ pub(crate) fn parse_collection(params: &QueryMultiMap) -> Option<String> {
 pub(crate) fn resolve_collection_filter(
     collection_id: Option<String>,
     collections: &CollectionStore,
-) -> ApiResult<Option<String>> {
+) -> ApiResult<Option<Arc<CollectionBitmaps>>> {
     let Some(id) = collection_id else {
         return Ok(None);
     };
 
     validate_collection_id(&id).map_err(bad_request)?;
 
-    if collections.get(&id).is_none() {
+    let Some(bitmaps) = collections.get(&id) else {
         return Err(collection_not_loaded(id));
-    }
+    };
 
-    Ok(Some(id))
+    Ok(Some(bitmaps))
 }
 
 pub(crate) fn parse_format(params: &QueryMultiMap) -> Option<String> {
@@ -144,12 +199,13 @@ pub(crate) fn parse_request(
         ));
     }
 
-    let mut filters = AbilityFilters::default();
-    filters.effects = parse_effect_slots(params)?;
-    filters.effect_mode = parse_effect_mode(params)?;
-    filters.support_t = parse_id_list(params, "support[t]")?;
-    filters.support_c = parse_id_list(params, "support[c]")?;
-    filters.support_o = parse_id_list(params, "support[o]")?;
+    let filters = AbilityFilters {
+        effects: parse_effect_slots(params)?,
+        effect_mode: parse_effect_mode(params)?,
+        support_t: parse_id_list(params, "support[t]")?,
+        support_c: parse_id_list(params, "support[c]")?,
+        support_o: parse_id_list(params, "support[o]")?,
+    };
 
     let factions = parse_factions(params)?;
     let sets = parse_sets(params)?;
@@ -165,15 +221,15 @@ pub(crate) fn parse_request(
     let forest_power = parse_cost_predicate(params, "forestPower")?;
     let mountain_power = parse_cost_predicate(params, "mountainPower")?;
     let ocean_power = parse_cost_predicate(params, "oceanPower")?;
-    let name = parse_name(params);
+    let name = parse_name(params)?;
     let cost_relation = parse_cost_relation(params)?;
     let sub_types = parse_sub_types(params);
     let has_no_effect = parse_has_no_effect(params)?;
     let has_zero_power = parse_has_zero_power(params)?;
     let artists = parse_artists(params);
     let sort = parse_sort(params)?;
-    let q = parse_q(params);
-    let debug_bga_trigram = params.contains_key("debug_bga_trigram");
+    let q = parse_q(params)?;
+    let debug_bga_trigram = parse_debug_bga_trigram(params);
     let with_families = params.contains_key("withFamilies");
 
     validate_idgd_types(state, &filters)?;
@@ -210,14 +266,16 @@ pub(crate) fn parse_request(
     })
 }
 
-pub(crate) fn parse_name(params: &QueryMultiMap) -> Option<String> {
-    let raw = get_first(params, "name")?;
+pub(crate) fn parse_name(params: &QueryMultiMap) -> ApiResult<Option<String>> {
+    let Some(raw) = get_first(params, "name") else {
+        return Ok(None);
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+        return Ok(None);
     }
+    validate_text_query("name", trimmed)?;
+    Ok(Some(trimmed.to_string()))
 }
 
 fn parse_sort_dir(raw: &str, full_value: &str) -> ApiResult<SortDir> {
@@ -283,14 +341,16 @@ pub(crate) fn parse_sort(params: &QueryMultiMap) -> ApiResult<Option<CardsSort>>
 
 /// Unified search box term: OR across name substring / exact ref / exact collector number. Same
 /// trim/empty rule as `parse_name`.
-pub(crate) fn parse_q(params: &QueryMultiMap) -> Option<String> {
-    let raw = get_first(params, "q")?;
+pub(crate) fn parse_q(params: &QueryMultiMap) -> ApiResult<Option<String>> {
+    let Some(raw) = get_first(params, "q") else {
+        return Ok(None);
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+        return Ok(None);
     }
+    validate_text_query("q", trimmed)?;
+    Ok(Some(trimmed.to_string()))
 }
 
 pub(crate) fn parse_collector_numbers(params: &QueryMultiMap) -> Vec<String> {
@@ -341,6 +401,11 @@ pub(crate) fn parse_id_list(params: &QueryMultiMap, key: &str) -> ApiResult<Vec<
             if s.is_empty() {
                 continue;
             }
+            if out.len() >= MAX_IDS_PER_BUCKET {
+                return Err(bad_request(format!(
+                    "parameter '{key}' exceeds maximum of {MAX_IDS_PER_BUCKET} ids"
+                )));
+            }
             out.push(parse_u32(key, s)?);
         }
     }
@@ -365,14 +430,30 @@ enum EffectFieldSelector {
     MatchCount,
 }
 
-/// Parses `effect[N][t|c|o|matchCount]` keys into ordered slots (sparse indices allowed).
+/// Parses `effect[N][t|c|o|matchCount]` keys into ordered slots (sparse indices allowed),
+/// capping `matchCount` at `UNIQUE_MAX_MAIN_LINES` (`3`) for unique-only `/api/v2/cards`.
 pub(crate) fn parse_effect_slots(params: &QueryMultiMap) -> ApiResult<Vec<EffectSlotFilter>> {
+    parse_effect_slots_with_max(params, UNIQUE_MAX_MAIN_LINES)
+}
+
+/// Parses `effect[N][t|c|o|matchCount]` keys into ordered slots (sparse indices allowed),
+/// allowing `matchCount` in `1..=max_match_count` and bounding distinct slot count to
+/// `MAX_EFFECT_SLOTS`.
+pub(crate) fn parse_effect_slots_with_max(
+    params: &QueryMultiMap,
+    max_match_count: u8,
+) -> ApiResult<Vec<EffectSlotFilter>> {
     let mut by_index: BTreeMap<u32, EffectSlotFilter> = BTreeMap::new();
 
     for key in params.keys() {
         let Some((index, field)) = parse_effect_param_key(key)? else {
             continue;
         };
+        if !by_index.contains_key(&index) && by_index.len() >= MAX_EFFECT_SLOTS {
+            return Err(bad_request(format!(
+                "too many effect[N] slots: maximum is {MAX_EFFECT_SLOTS}"
+            )));
+        }
         let slot = by_index.entry(index).or_insert_with(|| EffectSlotFilter {
             index,
             ..EffectSlotFilter::default()
@@ -387,7 +468,7 @@ pub(crate) fn parse_effect_slots(params: &QueryMultiMap) -> ApiResult<Vec<Effect
                 }
             }
             EffectFieldSelector::MatchCount => {
-                slot.match_count = parse_match_count(params, key)?;
+                slot.match_count = parse_match_count_with_max(params, key, max_match_count)?;
             }
         }
     }
@@ -398,14 +479,19 @@ pub(crate) fn parse_effect_slots(params: &QueryMultiMap) -> ApiResult<Vec<Effect
         .collect())
 }
 
-pub(crate) fn parse_match_count(params: &QueryMultiMap, key: &str) -> ApiResult<u8> {
+pub(crate) fn parse_match_count_with_max(
+    params: &QueryMultiMap,
+    key: &str,
+    max_match_count: u8,
+) -> ApiResult<u8> {
+    let max = max_match_count.max(1);
     let raw = get_first(params, key).unwrap_or("1").trim();
     let value = raw
         .parse::<u8>()
         .map_err(|_| bad_request(format!("invalid {key} value '{raw}'")))?;
-    if !(1..=3).contains(&value) {
+    if !(1..=max).contains(&value) {
         return Err(bad_request(format!(
-            "invalid {key} value '{raw}': expected 1, 2, or 3"
+            "invalid {key} value '{raw}': expected integer in 1..={max}"
         )));
     }
     Ok(value)
@@ -415,9 +501,6 @@ pub(crate) fn parse_match_count(params: &QueryMultiMap, key: &str) -> ApiResult<
 fn parse_effect_param_key(key: &str) -> ApiResult<Option<(u32, EffectFieldSelector)>> {
     const PREFIX: &str = "effect[";
     if !key.starts_with(PREFIX) {
-        return Ok(None);
-    }
-    if key == "effectMode" {
         return Ok(None);
     }
 
@@ -623,10 +706,9 @@ pub(crate) fn parse_cost_predicate(params: &QueryMultiMap, base: &str) -> ApiRes
     }
 
     if has_exact {
-        let v = get_first(params, exact_key).unwrap_or_default().trim();
-        if v.is_empty() {
+        let Some(v) = get_first_nonempty(params, exact_key) else {
             return Ok(None);
-        }
+        };
         return Ok(Some(CostPredicate::Exact(parse_cost_u8(base, v)?)));
     }
 
@@ -644,11 +726,7 @@ pub(crate) fn parse_cost_predicate(params: &QueryMultiMap, base: &str) -> ApiRes
         (&lt_key, CompareOp::Lt),
         (&lte_key, CompareOp::Lte),
     ] {
-        if let Some(v) = get_first(params, key) {
-            let v = v.trim();
-            if v.is_empty() {
-                continue;
-            }
+        if let Some(v) = get_first_nonempty(params, key) {
             bounds.push((op, parse_cost_u8(key, v)?));
         }
     }
@@ -1350,6 +1428,104 @@ mod tests {
         assert!(!flag("").unwrap());
         assert!(!parse_has_zero_power(&HashMap::new()).unwrap());
         assert_eq!(flag("maybe").unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn debug_bga_trigram_helper_handles_bare_and_explicit_booleans() {
+        let check = |vals: Option<Vec<&str>>| {
+            let mut p: QueryMultiMap = HashMap::new();
+            if let Some(v) = vals {
+                p.insert(
+                    "debug_bga_trigram".to_string(),
+                    v.into_iter().map(str::to_string).collect(),
+                );
+            }
+            parse_debug_bga_trigram(&p)
+        };
+        assert!(!check(None));
+        assert!(check(Some(vec![""])));
+        assert!(check(Some(vec!["  "])));
+        assert!(check(Some(vec!["1"])));
+        assert!(check(Some(vec!["true"])));
+        assert!(!check(Some(vec!["false"])));
+        assert!(!check(Some(vec!["FALSE"])));
+        assert!(!check(Some(vec!["0"])));
+        assert!(!check(Some(vec!["1", "false"])));
+        assert!(check(Some(vec!["false", "1"])));
+    }
+
+    #[test]
+    fn query_input_bounds_reject_excessive_slots_ids_and_text() {
+        let mut too_many_slots: QueryMultiMap = HashMap::new();
+        for i in 0..=MAX_EFFECT_SLOTS {
+            too_many_slots.insert(format!("effect[{i}][t]"), vec!["1".to_string()]);
+        }
+        assert_eq!(
+            parse_effect_slots(&too_many_slots).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut too_many_ids: QueryMultiMap = HashMap::new();
+        let csv = (1..=(MAX_IDS_PER_BUCKET + 1))
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        too_many_ids.insert("effect[0][t]".to_string(), vec![csv]);
+        assert_eq!(
+            parse_effect_slots(&too_many_ids).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut too_long_q: QueryMultiMap = HashMap::new();
+        too_long_q.insert("q".to_string(), vec!["a".repeat(MAX_TEXT_QUERY_CHARS + 1)]);
+        assert_eq!(parse_q(&too_long_q).unwrap_err().0, StatusCode::BAD_REQUEST);
+
+        let mut too_many_terms: QueryMultiMap = HashMap::new();
+        let terms = (0..=MAX_TEXT_QUERY_TERMS)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        too_many_terms.insert("q".to_string(), vec![terms]);
+        assert_eq!(
+            parse_q(&too_many_terms).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn parse_cost_predicate_skips_leading_empty_duplicate_value() {
+        let mut params: QueryMultiMap = HashMap::new();
+        params.insert(
+            "mainCost".to_string(),
+            vec!["".to_string(), "3".to_string()],
+        );
+        match parse_cost_predicate(&params, "mainCost").unwrap() {
+            Some(CostPredicate::Exact(3)) => {}
+            other => panic!("expected Exact(3), got {other:?}"),
+        }
+
+        let mut range_params: QueryMultiMap = HashMap::new();
+        range_params.insert(
+            "mainCost[gte]".to_string(),
+            vec!["  ".to_string(), "2".to_string()],
+        );
+        match parse_cost_predicate(&range_params, "mainCost").unwrap() {
+            Some(CostPredicate::RangeBounds(b)) => assert_eq!(b, vec![(CompareOp::Gte, 2)]),
+            other => panic!("expected RangeBounds([(Gte, 2)]), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_effect_slots_with_max_supports_four_main_lines() {
+        let mut params: QueryMultiMap = HashMap::new();
+        params.insert("effect[0][t]".to_string(), vec!["24".to_string()]);
+        params.insert("effect[0][matchCount]".to_string(), vec!["4".to_string()]);
+        let slots = parse_effect_slots_with_max(&params, 4).unwrap();
+        assert_eq!(slots[0].match_count, 4);
+        assert_eq!(
+            parse_effect_slots_with_max(&params, 3).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
     }
 }
 

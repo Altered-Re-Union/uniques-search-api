@@ -21,6 +21,9 @@ export type EffectCatalogItem = {
   text: Record<string, string>;
   isEcho?: boolean;
   isMain?: boolean;
+  duplicatedIdGd?: number[];
+  spellOnly?: boolean;
+  cardTypes?: string[];
 };
 
 export type EffectsCatalogResponse = {
@@ -113,10 +116,24 @@ export type CardSubType = {
   name: Record<string, string>;
 };
 
+export type CardAbilityElementV2 = {
+  idGd: number;
+  text: Record<string, string>;
+};
+
+export type CardAbilityV2 = {
+  kind: 'main' | 'echo';
+  line: number;
+  trigger: CardAbilityElementV2 | null;
+  condition: CardAbilityElementV2 | null;
+  output: CardAbilityElementV2 | null;
+};
+
 export type CardV2 = {
   reference: string;
   name: Record<string, string>;
   artist: string;
+  artists?: string[];
   set: CardSet;
   cardSubTypes: CardSubType[];
   mainCost: number;
@@ -131,6 +148,7 @@ export type CardV2 = {
    * data for that family. */
   collectorNumber?: string;
   debug_bga_trigram?: string;
+  abilities?: CardAbilityV2[];
 };
 
 export type FamilyMatchV2 = {

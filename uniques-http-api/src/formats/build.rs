@@ -1,5 +1,5 @@
-use anyhow::{anyhow, Result};
-use index_core::refs_bitmap::build_bitmaps_from_mixed_ref_strs;
+use anyhow::{anyhow, Context, Result};
+use index_core::path::parse_card_reference;
 use roaring::RoaringBitmap;
 
 use crate::index::loader::NonUniqueQueryIndex;
@@ -13,18 +13,45 @@ pub struct BuiltFormatBitmaps {
     pub nonunique: RoaringBitmap,
 }
 
+/// Resolve mixed unique and non-unique references strictly in O(1) per reference using the
+/// loaded hash lookup indexes (matching `index_core::refs_bitmap::build_bitmaps_from_mixed_ref_strs`
+/// semantics, including verbatim case-sensitive non-unique matching).
+fn resolve_mixed_refs(
+    index: &UniquesIndex,
+    nonunique: Option<&NonUniqueQueryIndex>,
+    refs: &[String],
+) -> Result<(RoaringBitmap, RoaringBitmap)> {
+    let mut unique = RoaringBitmap::new();
+    let mut nonunique_bmp = RoaringBitmap::new();
+    for reference in refs {
+        if let Ok(parsed) = parse_card_reference(reference) {
+            let bit = index
+                .family_lookup_index()
+                .resolve(&parsed)
+                .map_err(|_| anyhow!("reference not in catalog: {reference}"))?;
+            unique.insert(bit);
+            continue;
+        }
+        let print_idx = nonunique
+            .and_then(|nu| {
+                nu.resolve_reference(reference)
+                    .filter(|&idx| nu.reference_for(idx) == Some(reference.as_str()))
+            })
+            .with_context(|| format!("invalid reference {reference:?}"))?;
+        nonunique_bmp.insert(print_idx);
+    }
+    Ok((unique, nonunique_bmp))
+}
+
 /// Build format bitmaps for both catalogs.
 pub fn build_format_bitmap(
     index: &UniquesIndex,
     nonunique: Option<&NonUniqueQueryIndex>,
     def: &FormatDefinition,
 ) -> Result<BuiltFormatBitmaps> {
-    let nu_catalog = nonunique.map(|nu| &nu.catalog);
     match def.mode().map_err(|e| anyhow!(e))? {
         FormatMode::Include => {
-            let refs: Vec<&str> = def.included_refs.iter().map(String::as_str).collect();
-            let (unique, nonunique) =
-                build_bitmaps_from_mixed_ref_strs(index.catalog(), nu_catalog, &refs)?;
+            let (unique, nonunique) = resolve_mixed_refs(index, nonunique, &def.included_refs)?;
             Ok(BuiltFormatBitmaps {
                 negated: false,
                 unique,
@@ -50,9 +77,7 @@ pub fn build_format_bitmap(
                 unique |= index.set_bitmaps().union_requested(&def.excluded_sets);
             }
             if !def.excluded_refs.is_empty() {
-                let refs: Vec<&str> = def.excluded_refs.iter().map(String::as_str).collect();
-                let (u_refs, nu_refs) =
-                    build_bitmaps_from_mixed_ref_strs(index.catalog(), nu_catalog, &refs)?;
+                let (u_refs, nu_refs) = resolve_mixed_refs(index, nonunique, &def.excluded_refs)?;
                 unique |= u_refs;
                 nonunique_bmp |= nu_refs;
             }

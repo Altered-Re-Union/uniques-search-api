@@ -96,7 +96,7 @@ pub fn build_set_bitmaps(catalog: &Catalog) -> SetBitmaps {
         let end = family.start_bit.saturating_add(family.max_unique_id);
         by_set
             .entry(code)
-            .or_insert_with(RoaringBitmap::new)
+            .or_default()
             .insert_range(family.start_bit..end);
     }
 
@@ -131,7 +131,7 @@ pub fn build_subtype_bitmaps(catalog: &Catalog) -> BTreeMap<String, RoaringBitma
             }
             by_subtype
                 .entry(key)
-                .or_insert_with(RoaringBitmap::new)
+                .or_default()
                 .insert_range(family.start_bit..end);
         }
     }
@@ -316,16 +316,24 @@ pub fn build_family_sort_index(catalog: &Catalog) -> FamilySortIndex {
     indices.sort_by(|&a, &b| {
         let fa = &catalog.families[a];
         let fb = &catalog.families[b];
+        let col_a = fa
+            .collector_family_number
+            .as_deref()
+            .unwrap_or(&fa.family_number);
+        let col_b = fb
+            .collector_family_number
+            .as_deref()
+            .unwrap_or(&fb.family_number);
         let ka = (
             set_release_rank(family_set_code(catalog, fa)),
             faction_sort_rank(&fa.faction),
-            numeric_family_key(&fa.family_number),
+            numeric_family_key(col_a),
             fa.start_bit,
         );
         let kb = (
             set_release_rank(family_set_code(catalog, fb)),
             faction_sort_rank(&fb.faction),
-            numeric_family_key(&fb.family_number),
+            numeric_family_key(col_b),
             fb.start_bit,
         );
         ka.cmp(&kb)
@@ -335,16 +343,24 @@ pub fn build_family_sort_index(catalog: &Catalog) -> FamilySortIndex {
     indices.sort_by(|&a, &b| {
         let fa = &catalog.families[a];
         let fb = &catalog.families[b];
+        let col_a = fa
+            .collector_family_number
+            .as_deref()
+            .unwrap_or(&fa.family_number);
+        let col_b = fb
+            .collector_family_number
+            .as_deref()
+            .unwrap_or(&fb.family_number);
         let ka = (
             Reverse(set_release_rank(family_set_code(catalog, fa))),
             faction_sort_rank(&fa.faction),
-            numeric_family_key(&fa.family_number),
+            numeric_family_key(col_a),
             fa.start_bit,
         );
         let kb = (
             Reverse(set_release_rank(family_set_code(catalog, fb))),
             faction_sort_rank(&fb.faction),
-            numeric_family_key(&fb.family_number),
+            numeric_family_key(col_b),
             fb.start_bit,
         );
         ka.cmp(&kb)
@@ -765,6 +781,81 @@ pub fn read_manifest_from_local_path(path: &Path) -> Result<IndexManifest> {
     )
 }
 
+/// Version metadata read from a `.tar.zst` archive in a single streaming pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArchiveVersionInfo {
+    pub built_at_secs: u64,
+    pub has_embedded_nonunique: bool,
+}
+
+/// Read `manifest.json` and optional `nonunique/manifest.json` from a `.tar.zst` archive in one
+/// streaming pass, returning `max(unique.built_at_secs, nonunique.built_at_secs)` and whether the
+/// archive embeds its own `nonunique/` directory (matching `load_bundle_from_local_path`).
+pub(crate) fn read_archive_version_info(path: &Path) -> Result<ArchiveVersionInfo> {
+    if !is_tar_zst(path) {
+        bail!(
+            "INDEX_PATH must be a directory or a .tar.zst file (got {})",
+            path.display()
+        );
+    }
+    let (entries, has_catalog) = TarZstIndexStorage::read_selected_entries(
+        path,
+        &["manifest.json", "nonunique/manifest.json"],
+        &["nonunique/catalog.json"],
+    )?;
+    let manifest_bytes = entries
+        .get("manifest.json")
+        .with_context(|| format!("missing manifest.json in archive {}", path.display()))?;
+    let unique_manifest: IndexManifest = serde_json::from_slice(manifest_bytes)
+        .with_context(|| format!("parse manifest.json from {}", path.display()))?;
+    let nu_secs = match entries.get("nonunique/manifest.json") {
+        Some(bytes) => {
+            let nu_manifest: index_core::nonunique::NonUniqueManifest =
+                serde_json::from_slice(bytes).with_context(|| {
+                    format!("parse nonunique/manifest.json from {}", path.display())
+                })?;
+            nu_manifest.built_at_secs
+        }
+        None => 0,
+    };
+    Ok(ArchiveVersionInfo {
+        built_at_secs: unique_manifest.built_at_secs.max(nu_secs),
+        has_embedded_nonunique: has_catalog || entries.contains_key("nonunique/manifest.json"),
+    })
+}
+
+/// Read optional `nonunique/manifest.json` `built_at_secs` under `dir` (`0` when absent).
+pub(crate) fn read_optional_nonunique_version_from_dir(dir: &Path) -> Result<u64> {
+    let manifest_path = dir.join("nonunique").join("manifest.json");
+    let bytes = match std::fs::read(&manifest_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("read {}", manifest_path.display())),
+    };
+    let manifest: index_core::nonunique::NonUniqueManifest = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse {}", manifest_path.display()))?;
+    Ok(manifest.built_at_secs)
+}
+
+/// Read the effective index version (`max(unique.built_at_secs, nonunique.built_at_secs)`) from a
+/// local directory or `.tar.zst` archive (including sibling `nonunique/manifest.json` when the
+/// archive does not embed `nonunique/`).
+pub fn read_effective_version_from_local_path(path: &Path) -> Result<u64> {
+    if path.is_dir() {
+        let unique_secs = read_manifest_from_local_path(path)?.built_at_secs;
+        let nu_secs = read_optional_nonunique_version_from_dir(path)?;
+        return Ok(unique_secs.max(nu_secs));
+    }
+    let info = read_archive_version_info(path)?;
+    if !info.has_embedded_nonunique {
+        if let Some(parent_dir) = path.parent().filter(|p| p.is_dir()) {
+            let sibling_nu = read_optional_nonunique_version_from_dir(parent_dir)?;
+            return Ok(info.built_at_secs.max(sibling_nu));
+        }
+    }
+    Ok(info.built_at_secs)
+}
+
 /// Eagerly load the full index from storage into memory.
 pub fn load_uniques_index_from(storage: &impl IndexStorage) -> Result<UniquesIndex> {
     let index_dir = storage.source_path().to_path_buf();
@@ -1173,7 +1264,15 @@ fn load_stats(
             if count == 0 {
                 continue;
             }
-            let relative_path = format!("{}/{}", field_summary.bitmap_dir, format!("{value:02}.roar"));
+            if (value as usize) >= buckets.len() {
+                bail!(
+                    "stat field {} bucket {} out of range 0..={}",
+                    field_summary.field,
+                    value,
+                    buckets.len() - 1
+                );
+            }
+            let relative_path = format!("{}/{value:02}.roar", field_summary.bitmap_dir);
             if !storage.has_file(&relative_path) {
                 eprintln!(
                     "  warning: missing stat bitmap {relative_path} (count={count})"
@@ -1331,5 +1430,50 @@ mod tests {
             normalize_name_for_search("Élémentaire de Kélon"),
             "elementaire de kelon"
         );
+    }
+
+    #[test]
+    fn set_date_sort_uses_collector_family_number_when_inverted_from_family_number() {
+        let mut fam_a = test_family_entry_with_set(0, 2, "AX_01", SET_CORE);
+        fam_a.family_number = "01".to_string();
+        fam_a.collector_family_number = Some("020".to_string());
+
+        let mut fam_b = test_family_entry_with_set(2, 2, "AX_02", SET_CORE);
+        fam_b.family_number = "02".to_string();
+        fam_b.collector_family_number = Some("005".to_string());
+
+        let catalog = Catalog {
+            set: "ALL_SETS".to_string(),
+            faction_order: vec![],
+            families: vec![fam_a, fam_b],
+            total_bit_span: 4,
+        };
+        let sort = build_family_sort_index(&catalog);
+        // collector_family_number 005 (start=2) must precede 020 (start=0) for both directions.
+        assert_eq!(sort.set_date_asc[0].start, 2);
+        assert_eq!(sort.set_date_asc[1].start, 0);
+        assert_eq!(sort.set_date_desc[0].start, 2);
+        assert_eq!(sort.set_date_desc[1].start, 0);
+    }
+
+    #[test]
+    fn load_stats_rejects_out_of_range_bucket_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("load_stats_oob_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = DiskIndexStorage::new(&dir).unwrap();
+        let summary = StatsSummary {
+            version: 1,
+            set: "TEST".to_string(),
+            total_cards_indexed: 1,
+            fields: vec![index_core::schema::StatFieldSummary {
+                field: "main_cost".to_string(),
+                element_reference: "MAIN_COST".to_string(),
+                bitmap_dir: "stats/main_cost".to_string(),
+                counts: BTreeMap::from([(16u8, 1u64)]),
+            }],
+        };
+        let err = load_stats(&storage, &summary).unwrap_err();
+        assert!(err.to_string().contains("out of range"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

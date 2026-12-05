@@ -248,12 +248,27 @@ export function buildFilteredEffectsQuery(
 ): URLSearchParams {
   const params = new URLSearchParams();
   appendFilterParams(params, state);
-  params.append('rarity[]', 'UNIQUE');
+  params.set('kind', 'unique');
 
-  const slot =
-    target.region === 'echo'
-      ? 'support'
-      : String(compactedSlotIndex(state, target.slotIndex));
+  let slot: string;
+  if (target.region === 'echo') {
+    slot = 'support';
+  } else {
+    const uiSlot = state.effects[target.slotIndex];
+    if (uiSlot && slotHasValues(uiSlot)) {
+      slot = String(compactedSlotIndex(state, target.slotIndex));
+    } else {
+      // Point an empty UI slot past all compacted active slots so the server does not strip a
+      // neighboring populated slot when narrowing this combobox.
+      slot = String(activeEffectSlotCount(state));
+      if (uiSlot && uiSlot.matchCount !== 1) {
+        params.set(`effect[${slot}][matchCount]`, String(uiSlot.matchCount));
+      }
+      if (state.effectMode === 'or' && activeEffectSlotCount(state) >= 1) {
+        params.set('effectMode', 'or');
+      }
+    }
+  }
   params.set('editing', `${EFFECT_PART_NAMES[target.part]}:${slot}`);
 
   return params;

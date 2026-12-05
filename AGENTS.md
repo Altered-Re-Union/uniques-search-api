@@ -16,7 +16,7 @@ Rust modules use the 2018+ layout (`foo.rs` + `foo/`); never create `mod.rs` fil
 
 ## `total_bit_span` / `card_count` gotcha
 
-In unique `manifest.json` and `catalog.json`, `total_bit_span` (~5,455,928) counts **unique-card bit slots** (`1..=max_unique_id` per family, including zero-byte padding in `cards.bin` for missing `UniqueID`s), whereas distinct unique families (~527) and `idGd` ability fragments (~818) are small. Always intersect unique query results with `present_cards` when excluding padding slots. Non-unique prints (`ALL_SETS/nonunique/`) use a separate, dense, zero-based `print_index` bit space with no padding.
+In unique `manifest.json` and `catalog.json`, `total_bit_span` (~5,455,928) counts **unique-card bit slots** (`1..=max_unique_id` per family, including zero-byte padding in `cards.bin` for missing `UniqueID`s), whereas distinct unique families (~527) and canonical `idGd` ability fragments (~712 after deduplication) are small. Always intersect unique query results with `present_cards` when excluding padding slots. Non-unique prints (`ALL_SETS/nonunique/`) use a separate, dense, zero-based `print_index` bit space with no padding.
 
 ## Documentation pointers
 

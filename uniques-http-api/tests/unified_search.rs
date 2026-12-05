@@ -1482,3 +1482,127 @@ async fn nonunique_abilities_preserve_trailing_reminder_while_effects_catalog_st
         .expect("950 in /api/v2/effects");
     assert_eq!(out_entry["text"]["en_US"], "Draw a card.");
 }
+
+#[tokio::test]
+async fn search_supports_four_line_match_count_subtypes_i18n_debug_flag_and_bounds() {
+    let root_dir = std::env::temp_dir().join(format!("unified_p2_{}", uuid::Uuid::new_v4()));
+    let _guard = TempGuard(root_dir.clone());
+    fs::create_dir_all(&root_dir).unwrap();
+    let idx_dir = root_dir.join("idx");
+    let bundle_dir = idx_dir.join("CORE");
+    copy_dir_recursive(Path::new(FIXTURE_INDEX), &bundle_dir);
+
+    let cardsdata = root_dir.join("cardsdata");
+    let csv_root = cardsdata.join("data").join("csv");
+    let core_dir = csv_root.join("NonUnique").join("CORE");
+    fs::create_dir_all(&core_dir).unwrap();
+    fs::write(
+        csv_root.join("Sets.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCORE,Core,Coeur,,,\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("Artists.csv"), "Id,NickName\n7,Artist\n").unwrap();
+    fs::write(
+        csv_root.join("CardTypes.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nSPELL,Spell,Sort,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardFamilies.csv"),
+        "Id,Reference,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n1,F1,SPELL,Quad Spell,Sort Quadruple,,,\n",
+    )
+    .unwrap();
+    // Non-CHARACTER subtype (MANEUVER) absent from unique catalog.json, plus ENGINEER (present in
+    // unique catalog.json with multi-locale label that must not be overwritten).
+    fs::write(
+        csv_root.join("CardFamilySubTypes.csv"),
+        "CardFamilyId,CardSubTypeReference\n1,MANEUVER\n1,ENGINEER\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardSubTypes.csv"),
+        "Reference,Name_en_US\nMANEUVER,Maneuver\nENGINEER,CSV Engineer\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("Keywords.csv"),
+        "Reference,DisplayWeb_en_US,DisplayWeb_fr_FR,DisplayWeb_es_ES,DisplayWeb_de_DE,DisplayWeb_it_IT\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("Factions.csv"), "Reference,Name_en_US\nAX,Axiom\n").unwrap();
+    fs::write(
+        csv_root.join("EffectFragments.csv"),
+        "IdGd,Type,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n\
+24,TRIGGER,,MAIN_EFFECT,{J},{J},{J},{J},{J}\n\
+960,OUTPUT,,,Pulse.,Impulsion.,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("NonUniquePrints.csv"),
+        "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n\
+1,ALT_CORE_B_AX_01_R1,1,CORE,AX,R,B,0,7,BTG-001-R1,3,3,,,,, ,0,0,0\n",
+    )
+    .unwrap();
+    // 4 main lines all carrying trigger 24 + output 960.
+    fs::write(
+        core_dir.join("PrintEffectFragments.csv"),
+        "PrintId,DisplayIndex,TriggerId,ConditionId,EffectId\n\
+1,0,24,,960\n\
+1,1,24,,960\n\
+1,2,24,,960\n\
+1,3,24,,960\n",
+    )
+    .unwrap();
+
+    build_nonunique_index(&cardsdata, &["CORE".to_string()], &idx_dir).unwrap();
+    let mut settings = ServerState::for_test(load_index(Path::new(FIXTURE_INDEX)).unwrap())
+        .settings
+        .as_ref()
+        .clone();
+    settings.index.path = Some(bundle_dir.to_string_lossy().into_owned());
+    let server = ServerState::for_test(load_app_state(&settings).unwrap());
+
+    // SA-028: matchCount=4 is accepted on /api/v2/search and /api/v2/effects/filtered.
+    let (status, body) = get_json(
+        &server,
+        "/api/v2/search?effect[0][o]=960&effect[0][matchCount]=4",
+    )
+    .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["iter"]["total"], 1);
+    assert_eq!(body["cards"][0]["reference"], "ALT_CORE_B_AX_01_R1");
+
+    // SA-028: matchCount=5 exceeds max_main_lines (4) -> 400.
+    let (status, _) = get_json(
+        &server,
+        "/api/v2/search?effect[0][o]=960&effect[0][matchCount]=5",
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // XRP-006: non-CHARACTER subtype MANEUVER is localized from nonunique/subtypes.json, while
+    // ENGINEER keeps unique catalog's existing label.
+    let subs = body["cards"][0]["cardSubTypes"].as_array().unwrap();
+    let maneuver = subs.iter().find(|s| s["reference"] == "MANEUVER").unwrap();
+    assert_eq!(maneuver["name"]["en_US"], "Maneuver");
+    let engineer = subs.iter().find(|s| s["reference"] == "ENGINEER").unwrap();
+    assert_ne!(engineer["name"]["en_US"], "CSV Engineer");
+
+    // SA-010: bare `?debug_bga_trigram` attaches trigram on /api/v2/search; `=false` omits it.
+    let (status, body) = get_json(&server, "/api/v2/search?kind=unique&debug_bga_trigram").await;
+    assert_eq!(status, 200);
+    assert!(body["cards"][0]["debug_bga_trigram"].is_string());
+
+    let (status, body) =
+        get_json(&server, "/api/v2/search?kind=unique&debug_bga_trigram=false").await;
+    assert_eq!(status, 200);
+    assert!(body["cards"][0].get("debug_bga_trigram").is_none());
+
+    // SA-018: overly long `q` rejected with 400.
+    let long_q = "x".repeat(600);
+    let (status, _) = get_json(&server, &format!("/api/v2/search?q={long_q}")).await;
+    assert_eq!(status, 400);
+
+    // SA-004: effective version incorporates nonunique/manifest.json (> fixture unique 0).
+    assert!(server.app.current_built_at_secs() > 0);
+}

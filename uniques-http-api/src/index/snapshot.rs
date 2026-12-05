@@ -94,7 +94,16 @@ impl QuerySnapshot {
         collections: CollectionStore,
     ) -> Self {
         let effects = Arc::new(UnifiedEffectIndex::build(index.as_ref(), nonunique.as_deref()));
-        let subtype_names = Arc::new(subtype_names_from_index(index.as_ref()));
+        let mut subtype_names = subtype_names_from_index(index.as_ref());
+        if let Some(nu) = nonunique.as_deref() {
+            for (sub_ref, locs) in &nu.subtypes_i18n {
+                let entry = subtype_names.entry(sub_ref.clone()).or_default();
+                for (loc, name) in locs {
+                    entry.entry(loc.clone()).or_insert_with(|| name.clone());
+                }
+            }
+        }
+        let subtype_names = Arc::new(subtype_names);
         Self {
             index,
             nonunique,
@@ -104,6 +113,15 @@ impl QuerySnapshot {
             effects,
             subtype_names,
         }
+    }
+
+    /// Effective build timestamp across the unique and optional non-unique indexes so
+    /// non-unique-only rebuilds trigger and commit hot-reloads cleanly.
+    pub fn effective_built_at_secs(&self) -> u64 {
+        self.index
+            .manifest
+            .built_at_secs
+            .max(self.nonunique.as_deref().map_or(0, |nu| nu.built_at_secs))
     }
 
     /// Hydrate one unique `CardV2` by bit index, enriched with unified-search metadata
@@ -159,10 +177,12 @@ impl QuerySnapshot {
             .resolve_card_index(reference)
             .map_err(CardLookupError::Resolve)?;
 
-        let view = index.card_view(card_index).ok_or_else(|| {
-            CardLookupError::NotFound(format!("missing compact record for card_index {card_index}"))
-        })?;
-        if view.faction_code() == 0 {
+        if index.card_view(card_index).is_none() {
+            return Err(CardLookupError::NotFound(format!(
+                "missing compact record for card_index {card_index}"
+            )));
+        }
+        if !index.present_cards().contains(card_index) {
             return Err(CardLookupError::NotFound(format!(
                 "card not indexed at {reference}"
             )));

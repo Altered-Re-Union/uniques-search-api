@@ -45,9 +45,9 @@ Filters apply across **both** branches whenever meaningful. Requesting a value t
 | Parameter | Aliases | Type / Encoding | Example | Meaning |
 | --- | --- | --- | --- | --- |
 | `kind` | — | enum | `kind=nonunique` | Branch scope: `all` (default, aliases `both`, `unified`), `unique` (`uniques`), or `nonunique` (`non-unique`, `non_unique`, `nonuniques`). |
-| `q` | — | string | `q=Kelon` | Unified search box (see [Text search](#text-search)): matches if **any** of — every query word/phrase across card name + effect text in **one same locale**, exact `ref`, or exact `collectorNumber` (including 2-segment `SET-FAM` prefixes) — succeeds. |
-| `name` | — | string | `name=Ogun` | Word/phrase search on localized card name (every word in one same locale; on non-uniques also matches reference/collector substrings). |
-| `effectText` | `effect_text` | string | `effectText=ravitaillez` | Word/phrase search on localized effect text (including localized keyword display expansions such as `[RESUPPLY]` -> `Ravitaillez`), active on **both Uniques and non-Uniques**. |
+| `q` | — | string (max 512 chars / 32 terms) | `q=Kelon` | Unified search box (see [Text search](#text-search)): matches if **any** of — every query word/phrase across card name + effect text in **one same locale**, reference (`exact` on Uniques, case-insensitive substring on non-Uniques), or collector number (`exact` 4-segment / 2-segment `SET-FAM` on Uniques, case-insensitive substring on non-Uniques) — succeeds. |
+| `name` | — | string (max 512 chars / 32 terms) | `name=Ogun` | Word/phrase search on localized card name (every word in one same locale; on non-uniques also matches reference/collector substrings). |
+| `effectText` | `effect_text` | string (max 512 chars / 32 terms) | `effectText=ravitaillez` | Word/phrase search on localized effect text (including localized keyword display expansions such as `[RESUPPLY]` -> `Ravitaillez`), active on **both Uniques and non-Uniques**. |
 | `ref[]` | `ref` (CSV) | repeated / CSV | `ref[]=ALT_CORE_B_LY_30_R1` | Explicit list of Unique and/or non-Unique card references (OR within, AND across). Unknown references are silently ignored. |
 | `collectorNumber[]` | `collectorNumber` (CSV) | repeated / CSV | `collectorNumber[]=BTG-011` | Collector numbers (case-insensitive, OR within, AND across; unknown values silently ignored). Matches full unique numbers (`BTG-011-U-5`), full or locale-stripped non-unique numbers (`BTG-001-C`, `SDU-001-C-EN`, `SDU-001-C`), and **2-segment family prefixes** (`BTG-011`) across both branches. |
 | `family` | — | integer (`i64`) | `family=302` | CardsData `CardFamilyId`; matches every Unique and non-Unique print of that family. |
@@ -75,8 +75,8 @@ Filters apply across **both** branches whenever meaningful. Requesting a value t
 
 | Parameter | Aliases | Type / Encoding | Example | Meaning |
 | --- | --- | --- | --- | --- |
-| `effect[N][t\|c\|o]` | — | int / CSV `u32` | `effect[0][t]=24&effect[0][o]=42` | Structured main-ability Trigger (`[t]`), Condition (`[c]`), Output (`[o]`) `idGd`s on the **same line**, evaluated across both Uniques (M1..M3) and non-Uniques (`1..=max_main_lines`). |
-| `effect[N][matchCount]` | — | `1`, `2`, `3` | `effect[0][matchCount]=2` | Require at least `matchCount` distinct main ability lines matching slot `N` (default `1`). |
+| `effect[N][t\|c\|o]` | — | int / CSV `u32` (max 32 slots, 256 IDs/bucket) | `effect[0][t]=24&effect[0][o]=42` | Structured main-ability Trigger (`[t]`), Condition (`[c]`), Output (`[o]`) `idGd`s on the **same line**, evaluated across both Uniques (M1..M3) and non-Uniques (`1..=max_main_lines`). |
+| `effect[N][matchCount]` | — | `1..=max_main_lines` (at least `3`; `4` when 4-line non-Uniques are indexed) | `effect[0][matchCount]=2` | Require at least `matchCount` distinct main ability lines matching slot `N` (default `1`). Legacy `/api/v2/cards` remains capped at `1..=3`. |
 | `effectMode` | — | `and` \| `or` | `effectMode=or` | Combine multiple `effect[N]` slots with AND (default) or OR. |
 | `support[t\|c\|o]` | — | int / CSV `u32` | `support[o]=90` | Structured echo/support ability `idGd`s on the support line (both branches). |
 | `keywords[]` | `keywords`, `keyword[]`, `keyword` | repeated / CSV | `keywords[]=FLEETING,ECHO` | Canonical keyword tokens (e.g. `FLEETING`, `ANCHORED`, `RESUPPLY`, `BOOSTED`, `ECHO` or alias `SUPPORT`) across both branches. |
@@ -94,7 +94,7 @@ Filters apply across **both** branches whenever meaningful. Requesting a value t
 | `page` | — | `u32 >= 1` | `page=2` | 1-indexed page number (`offset = (page - 1) * limit`), echoed in `iter.page`. Mutually exclusive with `cursor` (`400` if combined). |
 | `cursor` | — | `usize >= 0` | `cursor=50` | 0-based offset into the combined result set; `iter.cursor` returns the next offset when more results exist and `page` is omitted. Mutually exclusive with `page`. |
 | `sort` | — | `<field>:<asc\|desc>` | `sort=setDate:desc` | Global sort across both branches (see [Sorting](#sorting)). When omitted or `default`, non-Unique matches appear first, followed by Unique matches (`window_across`). |
-| `debug_bga_trigram` | — | flag | `debug_bga_trigram=1` | Attach `debug_bga_trigram` on Unique cards when non-empty. |
+| `debug_bga_trigram` | — | flag | `debug_bga_trigram` or `debug_bga_trigram=1` | Attach `debug_bga_trigram` on Unique cards when non-empty. Bare key (`?debug_bga_trigram` / `=`) enables it; `false` or `0` disables it (consistent across `/api/v2/search`, `/api/v2/cards`, and `/api/v2/card/{ref}`). |
 
 ### Response (`GET` & `POST /api/v2/search`)
 
@@ -110,7 +110,7 @@ Each element of `cards[]` flattens an enriched **`CardV2`** object alongside `"k
     {
       "kind": "nonunique",
       "reference": "ALT_CORE_B_LY_04_C",
-      "name": { "en_US": " Kelon Elemental", "fr_FR": "Élémentaire de Kélon" },
+      "name": { "en_US": "Kelon Elemental", "fr_FR": "Élémentaire de Kélon" },
       "artist": "Zero Wen",
       "artists": ["Zero Wen"],
       "set": { "reference": "CORE", "name": "Beyond the Gates", "code": "BTG" },
@@ -131,7 +131,7 @@ Each element of `cards[]` flattens an enriched **`CardV2`** object alongside `"k
       "isBanned": false,
       "isErrated": false,
       "isSuspended": false,
-      "legalFormats": ["frontier", "standard"],
+      "legalFormats": ["frontier", "living-legend"],
       "abilities": [
         { "kind": "main", "line": 1, "trigger": { "idGd": 24, "text": { "en_US": "{J}" } }, "condition": null, "output": { "idGd": 108, "text": { "en_US": "..." } } }
       ]
@@ -153,7 +153,9 @@ Each element of `cards[]` flattens an enriched **`CardV2`** object alongside `"k
 }
 ```
 
-*(Note: Hero prints carry `null` for `mainCost`/`recallCost`/powers and include `"permanent": 2, "reserve": 2`; `legalFormats` is included whenever `[formats]` is enabled in server config.)*
+*(Note: Hero prints carry `null` for `mainCost`/`recallCost`/powers and include `"permanent": 2, "reserve": 2`; `legalFormats` is included whenever `[formats]` is enabled and at least one format loaded cleanly from `manifest.json` — omitted when `[formats]` is disabled or the manifest is empty / failed to load.)*
+
+*(Wire convention for `mainEffect` / `echoEffect`: **Unique** cards join multiple ability lines with double spaces `"  "` and keep raw bracketed keyword codes such as `[RESUPPLY]` from `idgd_catalog.json`; **non-Unique** prints join ability lines with newlines `"\n"` and expand `[KEYWORD]` tokens to localized unbracketed display text via `nonunique/keywords.json`, with suffix/parameter fallback for variants like `[TOUGH_PER_P_1]`. Consumers splitting ability lines across both branches should split on `/\r?\n|  /` and rely on `abilities[]` when structured per-line `idGd`s are needed.)*
 
 ### Variations
 
@@ -173,7 +175,8 @@ Exception: cards printed only with a `P` product have no `B` print, so their `P`
 - Unquoted words must **all** appear (in any order, as prefixes/substrings of words) within **one same locale** (`piochez carte` matches `Piochez une carte.`).
 - Double-quoted phrases stay adjacent (`"une carte"`).
 - Braced game symbols (`{J}`, `{R}`, `{2}`, `{D}`) tokenize as distinct symbols (`{J}` never matches ordinary words containing `j`).
-- On `/api/v2/search`, `q` checks every word across `name + effectText` in one same locale (with localized `[KEYWORD]` tokens expanded via `keywords.json`), OR exact `ref`, OR exact `collectorNumber`.
+- On `/api/v2/search`, `q` checks every word across `name + effectText` in one same locale (with localized `[KEYWORD]` tokens expanded via `keywords.json`), OR reference / collector number (**exact** `ref` or exact 4-segment / 2-segment `SET-FAM` collector number on Uniques; case-insensitive **substring** `.contains()` on non-Uniques).
+- Punctuation-only queries with no searchable tokens (e.g. `q=---`) act as a no-op and match all cards on both branches. Queries exceeding `512` characters or `32` parsed terms return `400 Bad Request`.
 
 ### Sorting
 
@@ -197,10 +200,12 @@ When `[formats]` is configured (`type = "disk"` with `path`, or `type = "http"` 
 
 ```json
 [
-  { "id": "standard", "path": "standard.json", "version": 1 },
-  { "id": "frontier", "path": "frontier.json", "version": 2 }
+  { "id": "frontier", "name": "Frontier", "path": "frontier.json", "version": 1 },
+  { "id": "living-legend", "name": "Living Legend", "path": "living-legend.json", "version": 1 }
 ]
 ```
+
+*(`"name"` is optional display metadata accepted and preserved in `manifest.json`; `"path"` must be a clean relative path under the formats root without `..` traversal or absolute prefixes.)*
 
 Each format file uses **either** include mode **or** exclude mode:
 
@@ -345,7 +350,7 @@ Look up a single **non-Unique or Unique** card by its exact `reference` (e.g. `A
   - `isSerialized`: `boolean`
   - `isBanned`, `isErrated`, `isSuspended`: `boolean`
   - `permanent`, `reserve`: `u8` (present on Hero cards; omitted otherwise)
-  - `legalFormats`: `string[]` (sorted IDs of configured `[formats]` where the card is legal; omitted when `[formats]` is not configured)
+  - `legalFormats`: `string[]` (sorted IDs of configured `[formats]` where the card is legal; omitted when `[formats]` is disabled or the manifest is empty / failed to load)
 
 | Status | Meaning |
 | --- | --- |
@@ -429,7 +434,7 @@ Response (`200 OK`):
 | **400** | Invalid `collection_id`, empty reference list, or unknown/unparseable reference |
 | **413** | Body exceeds `collections.max_post_payload_bytes` (`0` = 2 MiB default) |
 
-*(When querying `collection=<id>` on search/cards endpoints, an unknown or evicted ID returns **`422 Unprocessable Entity`** with `error: "collection_not_loaded"`, signaling the caller to `POST` the collection and retry.)*
+*(When querying `collection=<id>` on search/cards endpoints, an unknown or evicted ID returns **`422 Unprocessable Entity`** with `{ "error": "collection_not_loaded", "collection": "<id>" }`, signaling the caller to `POST` the collection and retry.)*
 
 ---
 
@@ -454,13 +459,13 @@ Each item in `triggers`, `conditions`, and `output` includes `idGd`, `text`, `is
 ```json
 {
   "triggers": [
-    { "idGd": 1, "text": { "en_US": "{R}", "fr_FR": "{R}" }, "isEcho": false, "isMain": true }
+    { "idGd": 1, "text": { "en_US": "{R}", "fr_FR": "{R}" }, "isEcho": false, "isMain": true, "cardTypes": ["CHARACTER"] }
   ],
   "conditions": [
-    { "idGd": 166, "text": { "en_US": "If you control two or more Plants other than me:" }, "isEcho": false, "isMain": true }
+    { "idGd": 166, "text": { "en_US": "If you control two or more Plants other than me:" }, "isEcho": false, "isMain": true, "cardTypes": ["CHARACTER"] }
   ],
   "output": [
-    { "idGd": 193, "text": { "en_US": "[AFTER_YOU]." }, "isEcho": false, "isMain": true }
+    { "idGd": 193, "text": { "en_US": "[AFTER_YOU]." }, "isEcho": false, "isMain": true, "cardTypes": ["CHARACTER"] }
   ]
 }
 ```

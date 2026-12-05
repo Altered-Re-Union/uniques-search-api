@@ -89,9 +89,10 @@ ALL_SETS/
     cards.bin                 # 9 bytes × card_count (`CompactNonUniqueFields`)
     prints.json               # `NonUniquePrintMeta[]` parallel to `catalog.json`
     card_types.json           # `{ card_type_ref: { locale: name } }`
+    subtypes.json             # Optional/sparse `{ subtype_ref: { locale: name } }` (from CardSubTypes.csv; omitted when empty)
     effect_text.json          # `[{ locale: expanded_text }]` parallel to `catalog.json`
-    keywords.json             # `{ keyword_ref: { locale: display_text } }`
-    idgd_catalog.json         # `{ entries: NonUniqueIdGdEntry[] }`
+    keywords.json             # Optional/sparse `{ keyword_ref: { locale: display_text } }` (omitted when empty)
+    idgd_catalog.json         # Optional/sparse `{ entries: NonUniqueIdGdEntry[] }` (omitted when empty)
     id_gd/
       <id_gd>.roar
       <id_gd>_m1.roar .. <id_gd>_mN.roar
@@ -181,7 +182,7 @@ All `.roar` files are **serialized Roaring bitmaps** (`roaring::RoaringBitmap::s
 
 - **`start_bit`** (`u32`): first `card_index` in this family span.
 - **`faction`** (`string`): two-letter nominal family faction code.
-- **`family_number`** (`string`): two-digit family number within the faction (e.g. `"04"`).
+- **`family_number`** (`string`): zero-padded family number within the faction (2+ digits, e.g. `"04"`, `"106"`).
 - **`family_id`** (`string`): `"{faction}_{family_number}"`.
 - **`source_set`** (`string`, optional): present on merged indexes; omitted on single-set indexes.
 - **`max_unique_id`** (`u32`): bit-span length reserved for this family.
@@ -516,7 +517,7 @@ Optional registry of custom reference-list filters registered via `cli-indexer a
   "kind": "merge",
   "built_at_secs": 1710000000,
   "card_count": 5455928,
-  "id_gd_count": 818,
+  "id_gd_count": 712,
   "total_bit_span": 5455928,
   "family_count": 527,
   "merge": {
@@ -529,7 +530,7 @@ Optional registry of custom reference-list filters registered via `cli-indexer a
 }
 ```
 
-*(For single-set builds, `"kind"` is `"build"` and `"merge"` is replaced by `"root"` and optional `"file_limit"`.)*
+*(For single-set builds, `"kind"` is omitted — only `"merge"` is written on merged indexes — and `"merge"` is replaced by `"root"` and optional `"file_limit"`.)*
 
 ---
 

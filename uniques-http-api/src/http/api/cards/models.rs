@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use index_core::faction_index::Faction;
+
+use crate::collections::CollectionBitmaps;
 
 // --- Response bodies ---
 
@@ -301,5 +304,5 @@ pub struct CardsRequest {
     pub debug_bga_trigram: bool,
     pub with_families: bool,
     pub format: Option<String>,
-    pub collection: Option<String>,
+    pub collection: Option<Arc<CollectionBitmaps>>,
 }

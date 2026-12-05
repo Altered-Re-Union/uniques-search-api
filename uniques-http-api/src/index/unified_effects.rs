@@ -196,11 +196,11 @@ impl UnifiedEffectIndex {
             nu_max_main_lines = nu.max_main_lines;
             for entry in &nu.idgd_catalog {
                 let canon_id = unique.resolve_id_gd(entry.id_gd);
-                id_to_type
+                let canon_type = id_to_type
                     .entry(canon_id)
                     .or_insert_with(|| entry.element_type.clone());
                 if !is_pure_reminder_translations(&entry.translations) {
-                    if let Some(kind) = EffectElementType::parse(&entry.element_type) {
+                    if let Some(kind) = EffectElementType::parse(canon_type) {
                         nu_ids_by_type_set
                             .entry(kind)
                             .or_default()
@@ -279,6 +279,11 @@ impl UnifiedEffectIndex {
 
     pub fn nonunique_effects_body(&self) -> &Arc<Bytes> {
         &self.nonunique_effects_body
+    }
+
+    /// Highest 1-based main effect line number supported across unique (`3`) and non-unique prints.
+    pub(crate) fn max_main_lines(&self) -> u8 {
+        self.nu_max_main_lines.max(3)
     }
 
     /// Validate that every `idGd` in `filters` exists in the merged catalog and matches its slot

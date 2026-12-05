@@ -53,12 +53,14 @@ impl TranslationText for LocaleText {
     }
 }
 
-/// True when the `en_US` translation is a pure parenthetical rules-reminder fragment.
+/// True when the `en_US` translation (or the first available locale when `en_US` is absent) is a
+/// pure parenthetical rules-reminder fragment.
 pub fn is_pure_reminder_translations<T: TranslationText>(
     translations: &BTreeMap<String, T>,
 ) -> bool {
     translations
         .get("en_US")
+        .or_else(|| translations.values().next())
         .is_some_and(|t| is_pure_reminder_text(t.as_str()))
 }
 
@@ -74,7 +76,9 @@ pub fn canonical_keyword(raw: &str) -> Option<String> {
         s if s.starts_with("ANCHORED") => "ANCHORED",
         s if s.starts_with("ASLEEP") => "ASLEEP",
         s if s.starts_with("ASCEND") || s == "DUE_TO_ASCENSION" => "ASCEND",
+        s if s.starts_with("AUGMENT") => "AUGMENT",
         s if s.starts_with("BOOSTED") => "BOOSTED",
+        s if s.starts_with("COMPLETED") => "COMPLETED",
         s if s.starts_with("COOLDOWN") => "COOLDOWN",
         s if s.starts_with("DEFENDER") => "DEFENDER",
         s if s.starts_with("ETERNAL") => "ETERNAL",
@@ -120,16 +124,64 @@ pub fn extract_bracket_tokens(text: &str) -> Vec<&str> {
 }
 
 /// Extract all canonical keyword codes referenced via `[KEYWORD]` tokens in `text`.
+///
+/// Skips `"ECHO"`, which is reserved as the synthetic support/echo-ability keyword (derived from
+/// `Slot=ECHO_EFFECT` / `{D}` / `EffectLine::Ec`) so signature-token mentions like `[ECHO]` in a
+/// main effect do not falsely classify the card as having a support ability.
 pub fn extract_canonical_keywords(text: &str, out: &mut BTreeSet<String>) {
     for token in extract_bracket_tokens(text) {
         if let Some(canon) = canonical_keyword(token) {
-            out.insert(canon);
+            if canon != "ECHO" {
+                out.insert(canon);
+            }
         }
     }
 }
 
+/// Extract a trailing numeric or `X` parameter suffix from a normalized uppercase keyword key
+/// (e.g. `TOUGH_PER_P_1` -> `Some("1")`, `TOUGH_FS_X` -> `Some("X")`).
+fn trailing_keyword_param(norm: &str) -> Option<&str> {
+    let (_, last) = norm.rsplit_once('_')?;
+    let is_param = !last.is_empty()
+        && (last == "X" || last.bytes().all(|b| b.is_ascii_digit()));
+    is_param.then_some(last)
+}
+
+/// Look up localized keyword translations for raw bracket token `key` (`TOUGH_PER_P_1`, `AFTER YOU`,
+/// `DEFENDER_TKN_P`, etc.), falling back from exact match to canonical base + trailing digit/X
+/// (`TOUGH_1`) or bare canonical base (`DEFENDER`, returning the trailing param to append when
+/// present so e.g. `SCOUT_5` renders as `Scout 5`).
+pub fn resolve_keyword_translations<'a>(
+    key: &'a str,
+    keywords: &'a BTreeMap<String, BTreeMap<String, String>>,
+) -> Option<(&'a BTreeMap<String, String>, Option<String>)> {
+    let norm = key.trim().replace(' ', "_").to_ascii_uppercase();
+    if norm.is_empty() || norm == "BB" {
+        return None;
+    }
+    if let Some(exact) = keywords.get(key).or_else(|| keywords.get(norm.as_str())) {
+        return Some((exact, None));
+    }
+    let canon = canonical_keyword(&norm)?;
+    if let Some(param) = trailing_keyword_param(&norm) {
+        let with_param = format!("{canon}_{param}");
+        if let Some(by_loc) = keywords.get(with_param.as_str()) {
+            return Some((by_loc, None));
+        }
+        if let Some(by_loc) = keywords.get(canon.as_str()) {
+            return Some((by_loc, Some(param.to_string())));
+        }
+    } else if canon != norm {
+        if let Some(by_loc) = keywords.get(canon.as_str()) {
+            return Some((by_loc, None));
+        }
+    }
+    None
+}
+
 /// Replace `[KEYWORD]` / `$[KEYWORD]` markers in `text` with their localized display text from
-/// `keywords` (falling back to `en_US`, dropping invisible `[BB]` / `$[BB]`, and preserving
+/// `keywords` (falling back to `en_US`, canonical/trailing-digit keyword fallback for suffixed
+/// variants absent from `Keywords.csv`, dropping invisible `[BB]` / `$[BB]`, and preserving
 /// unknown tokens).
 pub fn expand_keyword_tokens(
     text: &str,
@@ -153,13 +205,17 @@ pub fn expand_keyword_tokens(
             let clean_prefix = prefix.strip_suffix('$').unwrap_or(prefix);
             out.push_str(clean_prefix);
             let norm = key.trim().replace(' ', "_");
-            if let Some(by_loc) = keywords.get(key).or_else(|| keywords.get(norm.as_str())) {
+            if let Some((by_loc, append_param)) = resolve_keyword_translations(key, keywords) {
                 if let Some(disp) = by_loc
                     .get(locale)
                     .filter(|s| !s.is_empty())
                     .or_else(|| by_loc.get("en_US").filter(|s| !s.is_empty()))
                 {
                     out.push_str(disp);
+                    if let Some(param) = append_param {
+                        out.push(' ');
+                        out.push_str(&param);
+                    }
                 } else if norm != "BB" {
                     out.push('[');
                     out.push_str(key);
@@ -279,7 +335,8 @@ pub fn strip_trailing_reminder(text: &str) -> &str {
             || inside.ends_with(".\"")
             || inside.ends_with(".»")
             || inside.ends_with(". »")
-            || inside.ends_with(".”");
+            || inside.ends_with(".”")
+            || inside.ends_with(".\u{201c}");
         let is_reminder =
             inside_ends_sentence || (!before.ends_with(')') && preceded_by_sentence_end);
         if is_reminder {
@@ -363,6 +420,73 @@ mod tests {
         assert_eq!(
             strip_trailing_reminder("Draw a card. (Reminder 1.) (Reminder 2.)$[BB]"),
             "Draw a card."
+        );
+        // German closing double quote U+201C inside trailing reminder (SA-029).
+        assert_eq!(
+            strip_trailing_reminder("Ziehe eine Karte (\u{201e}Beispiel.\u{201c})"),
+            "Ziehe eine Karte"
+        );
+        let de_only = BTreeMap::from([("de_DE".to_string(), "(Nur ein Hinweis.)".to_string())]);
+        assert!(is_pure_reminder_translations(&de_only));
+    }
+
+    #[test]
+    fn canonical_keyword_normalizes_augment_and_completed_and_skips_echo_token() {
+        assert_eq!(canonical_keyword("AUGMENT_IMP").as_deref(), Some("AUGMENT"));
+        assert_eq!(canonical_keyword("COMPLETED_LOW").as_deref(), Some("COMPLETED"));
+        assert_eq!(canonical_keyword("ECHO").as_deref(), Some("ECHO"));
+
+        let mut out = BTreeSet::new();
+        extract_canonical_keywords(
+            "Create my [SIGNATURE_TOKEN]: [ECHO], then [AUGMENT_IMP] and [COMPLETED_LOW].",
+            &mut out,
+        );
+        assert!(!out.contains("ECHO"), "[ECHO] token must not populate synthetic ECHO keyword");
+        assert!(out.contains("AUGMENT"));
+        assert!(out.contains("COMPLETED"));
+    }
+
+    #[test]
+    fn expand_keyword_tokens_resolves_suffixed_variants_and_preserves_unknown() {
+        let mut kw = BTreeMap::new();
+        kw.insert(
+            "TOUGH_1".to_string(),
+            BTreeMap::from([
+                ("en_US".to_string(), "Tough 1".to_string()),
+                ("fr_FR".to_string(), "Coriace 1".to_string()),
+            ]),
+        );
+        kw.insert(
+            "DEFENDER".to_string(),
+            BTreeMap::from([
+                ("en_US".to_string(), "Defender".to_string()),
+                ("fr_FR".to_string(), "Défenseur".to_string()),
+            ]),
+        );
+        kw.insert(
+            "ASLEEP".to_string(),
+            BTreeMap::from([("en_US".to_string(), "Asleep".to_string())]),
+        );
+        kw.insert(
+            "ANCHORED".to_string(),
+            BTreeMap::from([("en_US".to_string(), "Anchored".to_string())]),
+        );
+        kw.insert(
+            "SCOUT".to_string(),
+            BTreeMap::from([("en_US".to_string(), "Scout".to_string())]),
+        );
+
+        assert_eq!(
+            expand_keyword_tokens(
+                "[TOUGH_PER_P_1], [DEFENDER_TKN_P], [ASLEEP_CHA_P], [ANCHORED_FS], [SCOUT_5], [ODDBALL].",
+                "en_US",
+                &kw,
+            ),
+            "Tough 1, Defender, Asleep, Anchored, Scout 5, [ODDBALL]."
+        );
+        assert_eq!(
+            expand_keyword_tokens("[TOUGH_PER_P_1] et [DEFENDER_TKN_P].", "fr_FR", &kw),
+            "Coriace 1 et Défenseur."
         );
     }
 }

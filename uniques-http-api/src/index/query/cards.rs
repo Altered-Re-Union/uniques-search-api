@@ -22,7 +22,7 @@ use crate::http::api::cards::models::{
 pub(crate) fn build_bitmap(
     state: &UniquesIndex,
     format_index: &FormatIndex,
-    collections: &CollectionStore,
+    _collections: &CollectionStore,
     req: &CardsRequest,
 ) -> QueryResult<RoaringBitmap> {
     let mut groups = Vec::new();
@@ -165,10 +165,8 @@ pub(crate) fn build_bitmap(
         groups.push(unified_search_bitmap(state, q));
     }
 
-    if let Some(id) = &req.collection {
-        if let Some(bitmaps) = collections.get(id) {
-            groups.push(bitmaps.unique.clone());
-        }
+    if let Some(bitmaps) = &req.collection {
+        groups.push(bitmaps.unique.clone());
     }
 
     let mut it = groups.into_iter();
@@ -812,7 +810,7 @@ pub(crate) fn families_from_bitmap(
         matches.push((group, count, card_index));
     }
 
-    let start = page.unwrap_or(1).saturating_sub(1) as usize * limit;
+    let start = (page.unwrap_or(1).saturating_sub(1) as usize).saturating_mul(limit);
     let mut families = Vec::new();
     let mut example_indices = Vec::new();
     for (group, count, card_index) in matches.into_iter().skip(start).take(limit) {
@@ -861,7 +859,7 @@ pub(crate) fn page_cards_v2_sorted(
 ) -> QueryResult<(Vec<CardV2>, Option<u32>)> {
     if let Some(sort) = sort {
         let offset = page
-            .map(|p| p.saturating_sub(1) as usize * limit)
+            .map(|p| (p.saturating_sub(1) as usize).saturating_mul(limit))
             .unwrap_or_else(|| cursor.unwrap_or(0) as usize);
         let (cards, next_offset_cursor) =
             page_sorted_cards(state, bitmap, offset, limit, sort, debug_bga_trigram)?;
@@ -1127,7 +1125,7 @@ fn build_main_effect_localized(
             if id == 0 {
                 continue;
             }
-            if let Some(entry) = state.idgd_entry(id as u32) {
+            if let Some(entry) = state.idgd_entry(state.resolve_id_gd(id as u32)) {
                 for k in entry.translations.keys() {
                     locales.insert(k.clone(), ());
                 }
@@ -1162,7 +1160,7 @@ fn build_echo_effect_localized(
         if id == 0 {
             continue;
         }
-        if let Some(entry) = state.idgd_entry(id as u32) {
+        if let Some(entry) = state.idgd_entry(state.resolve_id_gd(id as u32)) {
             for k in entry.translations.keys() {
                 locales.insert(k.clone(), ());
             }
@@ -1192,7 +1190,7 @@ fn build_effect_line_localized(
             continue;
         }
         let text = state
-            .idgd_entry(id as u32)
+            .idgd_entry(state.resolve_id_gd(id as u32))
             .map(|entry| pick_translation(&entry.translations, locale))
             .unwrap_or_default();
         if !text.is_empty() && !index_core::effect_text::is_empty_sentinel(&text) {
@@ -2348,5 +2346,95 @@ mod tests {
         assert!(card.abilities.is_empty());
         let json = serde_json::to_value(&card).unwrap();
         assert!(json.get("abilities").is_none());
+    }
+
+    #[test]
+    fn main_and_echo_effect_resolve_aliased_id_gd() {
+        use index_core::card::LocaleText;
+        use index_core::catalog::{Catalog, FamilyEntry, FamilySet};
+        use index_core::compact::{encode_record, CompactCardFields};
+        use index_core::idgd_catalog::{IdGdCatalog, IdGdCatalogEntry};
+        use index_core::idgd_collapse::IdGdAliasMap;
+
+        let catalog = Catalog {
+            set: "TEST".to_string(),
+            faction_order: vec!["AX".to_string()],
+            families: vec![FamilyEntry {
+                start_bit: 0,
+                faction: "AX".to_string(),
+                family_number: "01".to_string(),
+                family_id: "AX_01".to_string(),
+                source_set: None,
+                max_unique_id: 1,
+                card_count: 1,
+                first_reference: "ALT_TEST_B_AX_01_U_1".to_string(),
+                name: BTreeMap::from([("en_US".to_string(), "Alias Test".to_string())]),
+                artist: String::new(),
+                card_sub_types: vec![],
+                set: FamilySet {
+                    reference: "TEST".to_string(),
+                    name: "Test".to_string(),
+                    code: Some("TST".to_string()),
+                },
+                card_family_id: None,
+                collector_family_number: Some("001".to_string()),
+            }],
+            total_bit_span: 1,
+        };
+        let mut index = UniquesIndex::minimal_for_test(catalog, 1);
+        index.idgd_catalog = IdGdCatalog {
+            set: "TEST".to_string(),
+            entries: vec![IdGdCatalogEntry {
+                id_gd: 214,
+                card_count: 1,
+                bitmap_bytes: 1,
+                bitmap_file: "214.roar".to_string(),
+                element_type: "OUTPUT".to_string(),
+                translations: BTreeMap::from([
+                    (
+                        "en_US".to_string(),
+                        LocaleText {
+                            locale: "en_US".to_string(),
+                            text: "Draw a card.".to_string(),
+                        },
+                    ),
+                    (
+                        "fr_FR".to_string(),
+                        LocaleText {
+                            locale: "fr_FR".to_string(),
+                            text: "Piochez une carte.".to_string(),
+                        },
+                    ),
+                ]),
+                m1: None,
+                m2: None,
+                m3: None,
+                ec: None,
+                is_main: true,
+                is_echo: true,
+                duplicated_id_gd: vec![95],
+            }],
+        };
+        index.idgd_by_id = HashMap::from([(214, 0)]);
+        index.id_gd_aliases = IdGdAliasMap::from_catalog(&index.idgd_catalog);
+        // Unremapped compact record stores collapsed alias ID 95 -> canonical 214.
+        let fields = CompactCardFields {
+            faction_code: 1,
+            main_cost: 2,
+            recall_cost: 2,
+            mountain_power: 1,
+            ocean_power: 1,
+            forest_power: 1,
+            main_effect: [[0, 0, 95], [0, 0, 0], [0, 0, 0]],
+            echo_effect: [0, 0, 95],
+        };
+        index.cards = encode_record(&fields).to_vec();
+        index.present_cards.insert(0);
+
+        let card = card_v2_from_index(&index, 0, false).unwrap();
+        assert_eq!(card.main_effect.get("en_US").map(String::as_str), Some("Draw a card."));
+        assert_eq!(card.main_effect.get("fr_FR").map(String::as_str), Some("Piochez une carte."));
+        assert_eq!(card.echo_effect.get("en_US").map(String::as_str), Some("Draw a card."));
+        assert_eq!(card.echo_effect.get("fr_FR").map(String::as_str), Some("Piochez une carte."));
     }
 }

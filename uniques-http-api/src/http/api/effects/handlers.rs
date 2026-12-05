@@ -3,7 +3,8 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-use crate::http::api::cards::parse::{parse_match_count, parse_query_multimap};
+use crate::http::api::cards::models::EffectCombineMode;
+use crate::http::api::cards::parse::{parse_match_count_with_max, parse_query_multimap};
 use crate::http::api::error::{bad_request, map_query_error, ApiResult};
 use crate::http::api::search::{parse_kind, parse_request as parse_search_request};
 use crate::http::ServerState;
@@ -70,7 +71,8 @@ pub async fn get_effects_filtered(
             let min_m = match slot {
                 Some(s) => s.match_count.max(1) as usize,
                 None if params.contains_key(&mc_key) => {
-                    parse_match_count(&params, &mc_key)?.max(1) as usize
+                    parse_match_count_with_max(&params, &mc_key, snapshot.effects.max_main_lines())?
+                        .max(1) as usize
                 }
                 None => 1,
             };
@@ -87,8 +89,11 @@ pub async fn get_effects_filtered(
     };
 
     // Base = the reduced search space (both unique + non-unique) with the edited group removed.
+    // Under `effectMode=or`, main effect slots are unioned rather than intersected, so keeping
+    // sibling main slots in `base_req` would erroneously restrict reachable options for slot `n`.
     let mut base_req = req.clone();
     match region {
+        Region::Main(_) if req.effect_mode == EffectCombineMode::Or => base_req.effects.clear(),
         Region::Main(n) => base_req.effects.retain(|s| s.index != n),
         Region::Support => {
             base_req.support_t.clear();

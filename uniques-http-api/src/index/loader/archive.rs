@@ -71,6 +71,63 @@ impl TarZstIndexStorage {
         )
     }
 
+    /// Stream an archive on disk once, returning the contents of any entry in `read_targets` plus
+    /// whether any entry in `presence_targets` existed (without buffering those bytes). Stops
+    /// early once every entry across both sets has been seen.
+    pub fn read_selected_entries(
+        path: &Path,
+        read_targets: &[&str],
+        presence_targets: &[&str],
+    ) -> Result<(HashMap<String, Vec<u8>>, bool)> {
+        let file = File::open(path)
+            .with_context(|| format!("open archive {}", path.display()))?;
+        Self::read_selected_entries_from_reader(file, path, read_targets, presence_targets)
+    }
+
+    pub(crate) fn read_selected_entries_from_reader(
+        reader: impl Read,
+        source_label: &Path,
+        read_targets: &[&str],
+        presence_targets: &[&str],
+    ) -> Result<(HashMap<String, Vec<u8>>, bool)> {
+        let decoder = zstd::Decoder::new(reader)
+            .with_context(|| format!("open zstd decoder for {}", source_label.display()))?;
+        let mut archive = Archive::new(decoder);
+
+        let mut found: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut any_present = presence_targets.is_empty();
+
+        for entry in archive
+            .entries()
+            .with_context(|| format!("read tar entries from {}", source_label.display()))?
+        {
+            let mut entry = entry.with_context(|| {
+                format!("read tar entry from {}", source_label.display())
+            })?;
+            if entry.header().entry_type().is_dir() {
+                continue;
+            }
+            let Some(relative_path) = normalize_entry_path(&entry.path()?) else {
+                continue;
+            };
+            if !any_present && presence_targets.iter().any(|&p| p == relative_path) {
+                any_present = true;
+            }
+            if read_targets.iter().any(|&t| t == relative_path) {
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).with_context(|| {
+                    format!("read {relative_path} from {}", source_label.display())
+                })?;
+                found.insert(relative_path, bytes);
+            }
+            if found.len() == read_targets.len() && any_present {
+                break;
+            }
+        }
+
+        Ok((found, any_present))
+    }
+
     fn open_from_reader(reader: impl Read, source_label: PathBuf) -> Result<Self> {
         let decoder = zstd::Decoder::new(reader)
             .with_context(|| format!("open zstd decoder for {}", source_label.display()))?;

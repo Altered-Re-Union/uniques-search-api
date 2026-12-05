@@ -63,20 +63,12 @@ impl Default for CollectionsSettings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CardsSettings {
     /// Max POST body size for `POST /api/v2/cards` and `POST /api/v2/search` (same params as
     /// `GET`, carried in the body); `0` keeps Axum's default (2 MiB).
     #[serde(default)]
     pub max_post_payload_bytes: u64,
-}
-
-impl Default for CardsSettings {
-    fn default() -> Self {
-        Self {
-            max_post_payload_bytes: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -283,7 +275,9 @@ fn validate_settings(settings: &Settings) -> Result<()> {
     validate_reload(&settings.index.reload)?;
     if let Some(formats) = &settings.formats {
         if formats.reload_interval_secs > 0 && !formats.is_enabled() {
-            bail!("formats.reload_interval_secs requires formats.source.path to be set");
+            bail!(
+                "formats.reload_interval_secs requires formats.source.path or formats.source.manifest_url to be set"
+            );
         }
     }
     validate_collections(&settings.collections)?;

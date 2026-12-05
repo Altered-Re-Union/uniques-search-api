@@ -108,10 +108,10 @@ fn merge_nonunique_entries(
     output: &mut BTreeMap<u32, EffectPartWithRegion>,
 ) {
     let aliases = index_core::idgd_collapse::IdGdAliasMap::from_catalog(unique_catalog);
-    let unique_dups_by_id: BTreeMap<u32, &[u32]> = unique_catalog
+    let unique_by_id: BTreeMap<u32, &IdGdCatalogEntry> = unique_catalog
         .entries
         .iter()
-        .map(|e| (e.id_gd, e.duplicated_id_gd.as_slice()))
+        .map(|e| (e.id_gd, e))
         .collect();
     for entry in nu_entries {
         if is_pure_reminder_translations(&entry.translations) {
@@ -142,12 +142,20 @@ fn merge_nonunique_entries(
         } else {
             let mut card_types = Vec::new();
             merge_card_types(&mut card_types, &entry_types);
-            let translations = clean_translations(&entry.translations, kind);
-            let duplicated_id_gd = unique_dups_by_id
+            let mut translations = clean_translations(&entry.translations, kind);
+            // `nonunique/idgd_catalog.json` omits `"[]"` empty sentinels (e.g. idGd 23 / 191 for
+            // NO_TRIGGER / NO_CONDITION). When querying `?kind=nonunique`, fall back to the
+            // unique catalog's sentinel translations so all three `kind=` scopes expose identical
+            // `raw === "[]"` contract for UI consumers.
+            if translations.is_empty() {
+                if let Some(u_entry) = unique_by_id.get(&canon_id) {
+                    translations = clean_translations(&u_entry.translations, kind);
+                }
+            }
+            let duplicated_id_gd = unique_by_id
                 .get(&canon_id)
-                .copied()
-                .unwrap_or_default()
-                .to_vec();
+                .map(|e| e.duplicated_id_gd.clone())
+                .unwrap_or_default();
             target.insert(
                 canon_id,
                 EffectPartWithRegion {
@@ -422,5 +430,29 @@ mod tests {
         assert_eq!(list.output.len(), 1);
         assert_eq!(list.output[0].id_gd, 3);
         assert_eq!(list.output[0].duplicated_id_gd, vec![95, 195]);
+    }
+
+    #[test]
+    fn nonunique_list_falls_back_to_unique_empty_sentinel_text() {
+        let unique = IdGdCatalog {
+            set: "TEST".to_string(),
+            entries: vec![entry(191, "CONDITION", "[]", true, true)],
+        };
+        let nu = vec![NonUniqueIdGdEntry {
+            id_gd: 191,
+            element_type: "CONDITION".to_string(),
+            translations: BTreeMap::new(),
+            is_main: true,
+            is_echo: false,
+            main_lines: vec![1],
+            spell_only: false,
+            card_types: vec!["CHARACTER".to_string()],
+        }];
+        let list = build_nonunique_effects_list(&unique, &nu, None);
+        assert_eq!(list.conditions.len(), 1);
+        assert_eq!(
+            list.conditions[0].text.get("en_US").map(String::as_str),
+            Some("[]")
+        );
     }
 }

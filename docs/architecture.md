@@ -51,7 +51,7 @@ flowchart LR
 
 `cli-indexer` builds the index from two supported data sources:
 
-- **`CardsData` CSV referential (`build --source cardsdata` + `build-nonunique`)**: reads consolidated CSV tables directly from a [`CardsData`](https://github.com/Altered-Re-Union/CardsData) checkout (`CardFamilies.csv`, `CardFamilySubTypes.csv`, `EffectFragments.csv`, `Keywords.csv`, `Artists.csv`, `ArtistCreditMembers.csv`, `Sets.csv`, `Unique/<SET>/...`, `NonUnique/<SET>/...`). No intermediate per-card JSON files are ever materialized on disk:
+- **`CardsData` CSV referential (`build --source cardsdata` + `build-nonunique`)**: reads consolidated CSV tables directly from a [`CardsData`](https://github.com/Altered-Re-Union/CardsData) checkout (`CardFamilies.csv`, `CardFamilySubTypes.csv`, `CardSubTypes.csv`, `CardTypes.csv`, `EffectFragments.csv`, `Keywords.csv`, `Artists.csv`, `ArtistCreditMembers.csv`, `Sets.csv`, `Unique/<SET>/...`, `NonUnique/<SET>/...`). No intermediate per-card JSON files are ever materialized on disk:
   - For **uniques**, `index_core::cardsdata` constructs `CardJson` values in memory (including sharded `Unique/<SET>/<FACTION>/` layouts) and feeds the existing `CatalogBuilder` / `CompactCardFields` pipeline unchanged, then writes shared `families.json` and `artist_credits.json`.
   - For **non-uniques**, `index_core::nonunique` (`cli-indexer build-nonunique`) ingests one or many sets directly into `<out>/nonunique/` (plus root `families.json` and `artist_credits.json`).
 - **Equinox per-card JSON (`build --source json`, default)**: crawls legacy `json/<SET>/<faction>/<family>/ALT_*.json` trees (see [`equinox-card-format-json.md`](../cli-indexer/docs/equinox-card-format-json.md)) to produce per-set unique indexes.
@@ -72,7 +72,7 @@ Every queryable property is split into **membership** (Roaring bitmaps) and **co
   - `catalog.json` & `prints.json`: flat `print_index -> reference` array and rich `NonUniquePrintMeta` per print.
   - `cards.bin`: fixed **9-byte** `CompactNonUniqueFields` row per `print_index` (`faction_code`, `rarity_code`, `product_code`, `is_serialized`, and 5 `u8` stats).
   - `id_gd/*.roar` & `idgd_catalog.json`: positive-`idGd` whole-print and per-line (`_m1.._mN`, `_ec`) bitmaps, `spell_only`, and `card_types`.
-  - Categorical & stat bitmaps: `factions/` (incl. `NE.roar`), `rarity/`, `product/`, `set/`, `type/`, `subtype/`, `family/`, `keywords/`, `stats/`, `status/`, `cost_relations/`, `serialized.roar`, `has_no_effect.roar`, plus `effect_text.json`, `card_types.json`, `keywords.json`.
+  - Categorical & stat bitmaps: `factions/` (incl. `NE.roar`), `rarity/`, `product/`, `set/`, `type/`, `subtype/`, `family/`, `keywords/`, `stats/`, `status/`, `cost_relations/`, `serialized.roar`, `has_no_effect.roar`, plus `effect_text.json`, `card_types.json`, optional `subtypes.json`, and optional `keywords.json`.
 
 ---
 
@@ -99,7 +99,7 @@ While unique bit-spans retain positional `family_id` keys (`"AX_04"`) for refere
 Both unique and non-unique prints decompose abilities into shared positive `idGd` Trigger / Condition / Output fragments:
 
 - **`index_core::effect_text`** provides one canonical implementation for `[KEYWORD]` token extraction and normalization (handling multi-word/numbered tokens like `[AFTER YOU]`, `[TOUGH 1]`, `$[TAG]`), localized keyword display expansion (via `keywords.json`), `"[]"` empty-sentinel stripping, and parenthetical rules-reminder detection/stripping.
-- **`UnifiedEffectIndex`** (`uniques-http-api/src/index/unified_effects.rs`) binds unique `idgd_catalog` and non-unique `NonUniqueQueryIndex` abilities once at load time: it resolves collapsed alias `idGd`s onto canonical IDs, pre-canonicalizes non-unique per-line bitmaps (`nu_per_line`), pre-serializes `/api/v2/effects` JSON payloads (`unified`, `unique`, `nonunique`, exposing `spellOnly` and `cardTypes`), validates `effect[N][t|c|o]` / `support[t|c|o]` types, and computes co-occurring reachable `idGd`s across both branches for `/api/v2/effects/filtered`.
+- **`UnifiedEffectIndex`** (`uniques-http-api/src/index/unified_effects.rs`) binds unique `idgd_catalog` and non-unique `NonUniqueQueryIndex` abilities once at load time: it resolves collapsed alias `idGd`s onto canonical IDs, pre-canonicalizes non-unique per-line bitmaps (`nu_per_line`), pre-serializes `/api/v2/effects` JSON payloads for `unified` and `nonunique` (while `UniquesIndex::effects_body()` owns the pre-serialized `unique` payload, exposing `spellOnly` and `cardTypes`), validates `effect[N][t|c|o]` / `support[t|c|o]` types, and computes co-occurring reachable `idGd`s across both branches for `/api/v2/effects/filtered`.
 
 ### 4. Dual-branch formats (`frontier` unique-only include vs exclude) & collections
 
@@ -114,7 +114,7 @@ Both unique and non-unique prints decompose abilities into shared positive `idGd
 All runtime state in `uniques-http-api` sits behind an `Arc<QuerySnapshot>` inside `AppState` (`RwLock<Arc<QuerySnapshot>>`):
 
 - **`QuerySnapshot::assemble`** (`uniques-http-api/src/index/snapshot.rs`) is the single seam executed on both initial startup and background index hot-reload. It takes a raw `LoadedIndexBundle` and binds `artist_credits`, `families` onto `NonUniqueQueryIndex`, `keywords_i18n` onto `UniquesIndex` (`bind_effect_text_keywords`), `FormatIndex`, `UnifiedEffectIndex`, `subtype_names`, and `CollectionStore` before publishing—making partially-bound snapshots unrepresentable.
-- **Race-free hot-reload**: `AppState::commit_assembled_if_newer` swaps the active `Arc<QuerySnapshot>` only when `manifest.built_at_secs` strictly advances, and `AppState::swap_formats_if_same_index` ensures a concurrent `[formats]` hot-reload never overwrites a freshly reloaded index snapshot.
+- **Race-free hot-reload**: `AppState::commit_assembled_if_newer` swaps the active `Arc<QuerySnapshot>` only when effective `built_at_secs` (`max(unique, nonunique)`) strictly advances, and `AppState::swap_formats_if_same_index` verifies `Arc::ptr_eq` on both `index` and `nonunique` so a concurrent `[formats]` hot-reload never overwrites a freshly reloaded index snapshot.
 
 ---
 
@@ -199,7 +199,7 @@ src/
     admin/handlers.rs
     api.rs                  Merges v2 API routers
     api/
-      error.rs              `ApiError` JSON responses & status mapping (400 / 404 / 422 / 500)
+      error.rs              `ApiResult<T>` & JSON error helpers (`bad_request`, `not_found`, `collection_not_loaded`, `map_query_error`, `internal_server_error`)
       cards.rs              `GET` & `POST /api/v2/cards`, `GET /api/v2/card/{reference}`
       cards/
         handlers.rs  models.rs  parse.rs  test_support.rs

@@ -78,7 +78,7 @@ Build a per-set **Unique** index under `<out>/<SET>/` from either Equinox JSON o
 | `--source <json\|cardsdata>` | no | `json` | Input format: `json` (Equinox per-card JSON) or `cardsdata` (`CardsData` CSVs; also writes `<out>/<SET>/families.json` and `artist_credits.json`) |
 | `--limit <N>` | no | — | Stop after indexing **N** prints/files (testing / partial builds) |
 | `--profile` | no | `false` | Print phase timings (read, parse, process, write) for `--source json` (no effect with `--source cardsdata`; also enabled via `CLI_INDEXER_PROFILE=1` or `true`) |
-| `--merge-duplicated-abilities` | no | `true` | Collapse `idGd` entries that share the same element type and whitespace-normalized `en_US` effect text |
+| `--merge-duplicated-abilities <true\|false>` | no | `true` | Collapse `idGd` entries that share the same element type and whitespace-normalized `en_US` effect text |
 
 On success, prints a summary line with output path, processed count, family count, `idGd` bitmap count, and `total_bit_span`.
 
@@ -123,7 +123,7 @@ Merge two or more **existing** per-set Unique indexes into one global index. Out
 | `--index-dir <PATH>` | yes | — | Directory containing `<SET>/catalog.json` for each source set |
 | `--sets <LIST>` | yes | — | Comma-separated set codes in **precedence order** (used for overlap grouping and tie-breaking) |
 | `--out <PATH>` | yes | — | Output folder for the merged index (e.g. `./build/full_index/ALL_SETS`) |
-| `--merge-duplicated-abilities` | no | `true` | Collapse `idGd` entries sharing the same element type and whitespace-normalized `en_US` effect text |
+| `--merge-duplicated-abilities <true\|false>` | no | `true` | Collapse `idGd` entries sharing the same element type and whitespace-normalized `en_US` effect text |
 
 See [ALL_SETS index format](ALL_SETS-index-format.md) for merge ordering and on-disk layout.
 
@@ -230,7 +230,7 @@ cargo run -p uniques-http-api --release
 4. **Deprecated flat legacy environment variables** — still applied last for backward compatibility:
    - `PORT` -> `server.port`
    - `INDEX_PATH` -> `index.path` *(prints deprecation note)*
-   - `INDEX_RELOAD_INTERVAL_SECS` -> `index.reload.interval_secs`
+   - `INDEX_RELOAD_INTERVAL_SECS` -> `index.reload.interval_secs` *(requires `INDEX__RELOAD__ENABLED=true` / `index.reload.enabled = true`, otherwise startup validation fails)*
    - `FORMATS_PATH` -> `formats.source = { type = "disk", path = ... }` *(prints deprecation note)*
 
 ### Configuration keys (`Settings`)
@@ -240,7 +240,7 @@ cargo run -p uniques-http-api --release
 | `server.port` | `SERVER__PORT` | `8080` (`8234` in `local.toml.example`) | TCP port bound on `0.0.0.0` |
 | `index.source` | `INDEX__SOURCE` | `"disk"` | One of `"disk"`, `"archive"`, `"object_store"`, `"http"` |
 | `index.path` | `INDEX__PATH` | `"./build/full_index.tar.zst"` | Local `.tar.zst` archive or unpacked index directory (required for `disk` / `archive`) |
-| `index.object_store.url` | `INDEX__OBJECT_STORE__URL` | `""` | Cloud store prefix URL (`gs://...`, `s3://...`) holding `version.json` + `full_index.tar.zst` (required for `object_store`) |
+| `index.object_store.url` | `INDEX__OBJECT_STORE__URL` | `""` | Cloud store prefix URL (`gs://...`) holding `version.json` + `full_index.tar.zst` (required for `object_store`; default builds compile only `object_store`'s `"gcp"` feature — authenticated `s3://...` requires enabling `"aws"` in `uniques-http-api/Cargo.toml`, or use `index.source = "http"` for public HTTPS archives) |
 | `index.http.url` | `INDEX__HTTP__URL` | `""` | Direct unauthenticated URL to a `full_index.tar.zst` archive (required for `http`) |
 | `index.reload.enabled` | `INDEX__RELOAD__ENABLED` | `false` | Enable background index hot-reload (`disk`, `archive`, `object_store`; rejected for `http`) |
 | `index.reload.interval_secs` | `INDEX__RELOAD__INTERVAL_SECS` | unset | Poll interval in seconds (required when `index.reload.enabled = true`, forbidden when `false`) |
@@ -251,7 +251,9 @@ cargo run -p uniques-http-api --release
 | `collections.max_post_payload_bytes` | `COLLECTIONS__MAX_POST_PAYLOAD_BYTES` | `0` | Max body size for `POST /api/v2/collection/{id}` (`0` = 2 MiB default) |
 | `artists.cardsdata_csv_dir` | `ARTISTS__CARDSDATA_CSV_DIR` | unset | Optional `CardsData/data/csv` path to build artist credit mappings at load time (overrides `artist_credits.json`) |
 | `formats.reload_interval_secs` | `FORMATS__RELOAD_INTERVAL_SECS` | `0` | Poll interval in seconds for `[formats]` manifest hot-reload (`0` or omitted = disabled) |
-| `formats.source.type` | `FORMATS__SOURCE__TYPE` | *(disabled)* | `"disk"` (requires `formats.source.path`) or `"http"` (requires `formats.source.manifest_url`) |
+| `formats.source.type` | `FORMATS__SOURCE__TYPE` | *(disabled)* | `"disk"` or `"http"` |
+| `formats.source.path` | `FORMATS__SOURCE__PATH` | unset | Local directory holding `manifest.json` and format JSON files (required when `formats.source.type = "disk"`) |
+| `formats.source.manifest_url` | `FORMATS__SOURCE__MANIFEST_URL` | unset | HTTPS URL to `manifest.json`; sibling format files resolve relative to it (required when `formats.source.type = "http"`) |
 
 ### Docker / Cloud Run
 

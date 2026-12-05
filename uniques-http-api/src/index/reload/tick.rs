@@ -7,7 +7,7 @@ use super::source::IndexSource;
 pub(super) async fn reload_tick(
     state: &AppState,
     settings: &Settings,
-    source: &(impl IndexSource + Clone + 'static),
+    source: &(impl IndexSource + 'static),
 ) -> anyhow::Result<()> {
     let version_source = source.clone();
     let remote_version = tokio::task::spawn_blocking(move || version_source.read_version()).await??;

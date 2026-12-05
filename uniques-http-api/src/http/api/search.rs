@@ -22,11 +22,12 @@ use serde::Serialize;
 use crate::config::CardsSettings;
 use crate::http::api::cards::models::{AbilityFilters, CardV2, CardsSort, SortDir, SortField};
 use crate::http::api::cards::parse::{
-    get_first, has_any, parse_artists, parse_collection, parse_collector_numbers,
-    parse_cost_predicate, parse_cost_relation, parse_effect_mode, parse_effect_slots, parse_format,
-    parse_has_no_effect, parse_has_zero_power, parse_id_list, parse_name, parse_q,
+    get_first, parse_artists, parse_collection, parse_collector_numbers, parse_cost_predicate,
+    parse_cost_relation, parse_debug_bga_trigram, parse_effect_mode, parse_effect_slots_with_max,
+    parse_format, parse_has_no_effect, parse_has_zero_power, parse_id_list, parse_name, parse_q,
     parse_query_multimap, parse_refs, parse_sets, parse_sort, parse_sub_types, parse_u32,
-    parse_usize, resolve_collection_filter, resolve_format_filter, QueryMultiMap,
+    parse_usize, resolve_collection_filter, resolve_format_filter, validate_text_query,
+    QueryMultiMap,
 };
 use crate::http::api::error::{bad_request, map_query_error, ApiResult};
 use crate::http::ServerState;
@@ -221,8 +222,8 @@ fn respond_facets(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
 
 /// For each value, the number of cards of `matches` that carry it, summed over both branches
 /// (each branch pairs its matching cards with its own per-value bitmaps). Zero counts are omitted.
-fn count_by_value<'a>(
-    branches: [(&RoaringBitmap, Option<&'a BTreeMap<String, RoaringBitmap>>); 2],
+fn count_by_value(
+    branches: [(&RoaringBitmap, Option<&BTreeMap<String, RoaringBitmap>>); 2],
 ) -> BTreeMap<String, u64> {
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     for (matches, by_value) in branches {
@@ -847,10 +848,13 @@ pub(crate) fn parse_request(
     let index = snapshot.index.as_ref();
     let format_index = snapshot.formats.as_ref();
     let collections = &snapshot.collections;
-    let q = parse_q(params);
-    let name = parse_name(params);
+    let q = parse_q(params)?;
+    let name = parse_name(params)?;
     let effect_text = parse_nonempty_param(params, &["effectText", "effect_text"]);
-    let effects = parse_effect_slots(params)?;
+    if let Some(ref et) = effect_text {
+        validate_text_query("effectText", et)?;
+    }
+    let effects = parse_effect_slots_with_max(params, snapshot.effects.max_main_lines())?;
     let effect_mode = parse_effect_mode(params)?;
     let support_t = parse_id_list(params, "support[t]")?;
     let support_c = parse_id_list(params, "support[c]")?;
@@ -940,7 +944,7 @@ pub(crate) fn parse_request(
         return Err(bad_request("cannot combine 'page' and 'cursor'"));
     }
 
-    let debug_bga_trigram = has_any(params, "debug_bga_trigram");
+    let debug_bga_trigram = parse_debug_bga_trigram(params);
 
     Ok(SearchRequest {
         q,

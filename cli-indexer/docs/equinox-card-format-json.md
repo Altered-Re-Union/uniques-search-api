@@ -48,7 +48,7 @@ Observed folder characteristics:
 For ordinary card files, the path encodes an important identifier:
 
 - `faction`: a two-letter code, one of `AX`, `BR`, `LY`, `MU`, `OR`, or `YZ`
-- `familyNumber`: the two-digit family number within that faction
+- `familyNumber`: the zero-padded (2+ digit, e.g. `06`, `32`, `106`) family number within that faction
 - `familyId`: the combination of `faction` and `familyNumber` (`"{faction}_{familyNumber}"`)
 - **UniqueID**: the unpadded decimal after `_U_` in the filename (e.g. `5` in `..._U_5`)
 
@@ -56,7 +56,7 @@ For ordinary card files, the path encodes an important identifier:
 
 `familyId` is treated as a first-class positional identifier by the unique catalog. It identifies the unique card family span; UniqueID identifies which unique print within that span.
 
-The number of cards per `familyId` is **variable** (not a fixed count per family). `CatalogBuilder` records `start_bit` and `max_unique_id` per family in `catalog.json` for `O(log F)` reverse bit-to-reference lookup (see [`docs/ALL_SETS-index-format.md`](../../docs/ALL_SETS-index-format.md#catalogjson)).
+The number of cards per `familyId` is **variable** (not a fixed count per family). `CatalogBuilder` records sorted `start_bit` and `max_unique_id` spans per family in `catalog.json` for reverse bit-to-reference lookup (`O(F)` linear reverse scan in `Catalog::family_for_bit`, binary-searchable in `O(log F)`; see [`docs/ALL_SETS-index-format.md`](../../docs/ALL_SETS-index-format.md#catalogjson-unique-catalog)).
 
 ### Numbering Differences Between Sets
 

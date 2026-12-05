@@ -25,8 +25,10 @@ pub fn write_roar(path: &Path, bitmap: &RoaringBitmap) -> Result<u64> {
 /// returns `Ok(None)` when empty.
 pub fn write_roar_if_nonempty(path: &Path, bitmap: &RoaringBitmap) -> Result<Option<u64>> {
     if bitmap.is_empty() {
-        if path.exists() {
-            fs::remove_file(path).with_context(|| format!("remove stale {}", path.display()))?;
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove stale {}", path.display())),
         }
         return Ok(None);
     }

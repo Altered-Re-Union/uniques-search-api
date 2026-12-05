@@ -1,3 +1,5 @@
+use std::path::{Component, Path};
+
 use serde::Deserialize;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -5,8 +7,38 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct FormatsManifestEntry {
     pub id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub name: Option<String>,
     pub path: String,
     pub version: u64,
+}
+
+/// Ensure a manifest `path` is a clean relative POSIX path staying beneath the formats root
+/// (rejects empty paths, absolute/prefixed paths, `..` traversal, and backslashes).
+pub fn validate_relative_path(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("format manifest path must not be empty".into());
+    }
+    if path.contains('\\') || path.starts_with('/') {
+        return Err(format!("invalid format manifest path {path:?}: must be a relative path"));
+    }
+    let mut has_normal = false;
+    for comp in Path::new(path).components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "invalid format manifest path {path:?}: path traversal or absolute path is not allowed"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!("invalid format manifest path {path:?}: must name a file"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -48,6 +80,7 @@ impl FormatDefinition {
 
     pub fn cross_check_manifest(&self, entry: &FormatsManifestEntry) -> Result<(), String> {
         Self::validate_id(&self.id)?;
+        validate_relative_path(&entry.path)?;
         if self.id != entry.id {
             return Err(format!(
                 "format id {:?} does not match manifest id {:?}",

@@ -9,12 +9,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use index_core::artist_credits::{normalize_wanted_artists, ArtistCredits};
 use index_core::family_catalog::FamilyCatalogEntry;
 use index_core::nonunique::{
     CompactNonUniqueFields, CompactNonUniqueView, NonUniqueCatalog, NonUniqueIdGdCatalog,
-    NonUniqueIdGdEntry, NonUniquePrintMeta,
+    NonUniqueIdGdEntry, NonUniqueManifest, NonUniquePrintMeta, RECORD_SIZE,
 };
 use roaring::RoaringBitmap;
 
@@ -102,6 +102,10 @@ pub struct NonUniqueQueryIndex {
     pub id_gd_per_line: BTreeMap<(u32, NonUniqueEffectLine), RoaringBitmap>,
     /// Highest 1-based main effect line number seen across non-unique prints (at least 3).
     pub max_main_lines: u8,
+    /// Unix epoch timestamp from `nonunique/manifest.json` (`0` when absent on legacy builds).
+    pub built_at_secs: u64,
+    /// Localized subtype names (`nonunique/subtypes.json`: `subtype_ref -> locale -> text`).
+    pub subtypes_i18n: BTreeMap<String, BTreeMap<String, String>>,
     /// Localized keyword display texts (`nonunique/keywords.json`: `keyword_ref -> locale -> text`).
     pub keywords_i18n: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -342,7 +346,21 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
         return Ok(None);
     }
     let catalog: NonUniqueCatalog = read_json(storage, "nonunique/catalog.json")?;
+    let built_at_secs = if storage.has_file("nonunique/manifest.json") {
+        let manifest: NonUniqueManifest = read_json(storage, "nonunique/manifest.json")?;
+        manifest.built_at_secs
+    } else {
+        0
+    };
     let cards = storage.read_bytes("nonunique/cards.bin")?;
+    let expected_cards_len = catalog.total_cards() as u64 * RECORD_SIZE as u64;
+    if cards.len() as u64 != expected_cards_len {
+        bail!(
+            "nonunique/cards.bin size mismatch: expected {expected_cards_len} bytes ({} * {RECORD_SIZE}), got {}",
+            catalog.total_cards(),
+            cards.len()
+        );
+    }
 
     let faction = load_named_bitmap_list(storage, "nonunique/factions", &FACTION_CODES)?;
     let rarity = load_named_bitmap_list(storage, "nonunique/rarity", &["C", "R", "E", "U"])?;
@@ -495,6 +513,13 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
         }
     }
 
+    let subtypes_i18n: BTreeMap<String, BTreeMap<String, String>> =
+        if storage.has_file("nonunique/subtypes.json") {
+            read_json(storage, "nonunique/subtypes.json")?
+        } else {
+            BTreeMap::new()
+        };
+
     let keywords_i18n: BTreeMap<String, BTreeMap<String, String>> =
         if storage.has_file("nonunique/keywords.json") {
             read_json(storage, "nonunique/keywords.json")?
@@ -536,6 +561,8 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
         id_gd_whole,
         id_gd_per_line,
         max_main_lines,
+        built_at_secs,
+        subtypes_i18n,
         keywords_i18n,
     }))
 }
@@ -571,12 +598,13 @@ fn compute_stat_missing(
         let bmp = if prints.len() as u32 == all_prints.len() as u32 && !prints.is_empty() {
             let mut m = RoaringBitmap::new();
             for (idx, meta) in prints.iter().enumerate() {
+                let in_bucket = |v: Option<u8>| v.is_some_and(|x| (x as usize) < VALUE_BUCKETS);
                 let present = match stat {
-                    "main_cost" => meta.main_cost.is_some(),
-                    "recall_cost" => meta.recall_cost.is_some(),
-                    "mountain_power" => meta.mountain_power.is_some(),
-                    "ocean_power" => meta.ocean_power.is_some(),
-                    "forest_power" => meta.forest_power.is_some(),
+                    "main_cost" => in_bucket(meta.main_cost),
+                    "recall_cost" => in_bucket(meta.recall_cost),
+                    "mountain_power" => in_bucket(meta.mountain_power),
+                    "ocean_power" => in_bucket(meta.ocean_power),
+                    "forest_power" => in_bucket(meta.forest_power),
                     _ => false,
                 };
                 if !present {

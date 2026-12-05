@@ -243,9 +243,11 @@ fn load_format_index_from_root(
                 let entry = entry.clone();
                 let root = root.to_path_buf();
                 s.spawn(move || {
-                    let file_path = root.join(&entry.path);
-                    let outcome = load_single_format(index, nonunique, &entry, &file_path)
-                        .map_err(|e| e.to_string());
+                    let outcome = super::schema::validate_relative_path(&entry.path).and_then(|()| {
+                        let file_path = root.join(&entry.path);
+                        load_single_format(index, nonunique, &entry, &file_path)
+                            .map_err(|e| e.to_string())
+                    });
                     LoadedEntryResult {
                         id: entry.id,
                         version: entry.version,
@@ -318,9 +320,11 @@ fn load_format_index_from_http(
                 let client = client.clone();
                 let url = http.file_url(&entry.path);
                 s.spawn(move || {
-                    let outcome = fetch_text(&client, &url).and_then(|text| {
-                        load_single_format_from_text(index, nonunique, &entry, &text, &url)
-                            .map_err(|e| e.to_string())
+                    let outcome = super::schema::validate_relative_path(&entry.path).and_then(|()| {
+                        fetch_text(&client, &url).and_then(|text| {
+                            load_single_format_from_text(index, nonunique, &entry, &text, &url)
+                                .map_err(|e| e.to_string())
+                        })
                     });
                     LoadedEntryResult {
                         id: entry.id,
@@ -562,5 +566,46 @@ mod tests {
 
         let loaded = load_format_index(&test_index(), None, &formats_settings(&dir));
         assert!(loaded.by_id.is_empty());
+    }
+
+    #[test]
+    fn manifest_path_traversal_marks_format_failed_and_name_is_accepted() {
+        let dir = std::env::temp_dir().join(format!("formats_trav_{}", uuid::Uuid::new_v4()));
+        let sub = dir.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            dir.join("escape.json"),
+            r#"{"id":"esc","version":1,"included_refs":["ALT_CORE_B_AX_01_U_1"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            sub.join("ok.json"),
+            r#"{"id":"ok","version":1,"included_refs":["ALT_CORE_B_AX_01_U_1"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            sub.join("manifest.json"),
+            r#"[
+  {"id":"esc","name":"Escape","path":"../escape.json","version":1},
+  {"id":"abs","path":"/etc/passwd","version":1},
+  {"id":"ok","name":"Frontier","path":"ok.json","version":1}
+]"#,
+        )
+        .unwrap();
+
+        let loaded = load_format_index(&test_index(), None, &formats_settings(&sub));
+        assert!(matches!(
+            loaded.get("esc").unwrap().status,
+            FormatLoadStatus::Failed
+        ));
+        assert!(matches!(
+            loaded.get("abs").unwrap().status,
+            FormatLoadStatus::Failed
+        ));
+        assert!(matches!(
+            loaded.get("ok").unwrap().status,
+            FormatLoadStatus::Ready { .. }
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -47,14 +47,15 @@ Access the demo UI at https://taum.github.io/rust-cards-api/
 
    Save it to `build/full_index.tar.zst` at the repository root (`build/` is gitignored).
 
-   Copy the local configuration templates (also gitignored):
+   Copy the local API configuration template (gitignored):
 
    ```bash
    cp uniques-http-api/config/local.toml.example uniques-http-api/config/local.toml
+   # Optional — only needed for `just publish-index` / `just docker-push`:
    cp .env.local.template .env.local
    ```
 
-   > Note: `local.toml.example` enables sample `[formats]` pointing at `./build/formats`. Either comment out the `[formats]` section in `uniques-http-api/config/local.toml` or point `formats.source.path` to `./formats` if `./build/formats` does not exist locally.
+   > Note: `local.toml.example` enables `[formats]` pointing at the checked-in `./formats` directory (`frontier`, `living-legend`). Comment out the `[formats]` section in `uniques-http-api/config/local.toml` if you want to disable format filters locally.
 
 4. **Run from the repository root**
 
@@ -100,7 +101,7 @@ Supported `[index]` sources:
 | `index.source` | Required setting | Hot-reload (`[index.reload]`) | Notes |
 | --- | --- | --- | --- |
 | `"disk"` / `"archive"` | `index.path` | Supported | Accepts either a `.tar.zst` archive or an unpacked index directory (`ALL_SETS`); when reading a `.tar.zst` file, optional sibling `nonunique/`, `families.json`, and `artist_credits.json` in the parent folder are also picked up if absent from the archive. |
-| `"object_store"` | `index.object_store.url` | Supported | Reads `<prefix>/version.json` + `<prefix>/full_index.tar.zst` via `object_store` (GCS, S3, …), with ETag and optional SHA-256 verification. |
+| `"object_store"` | `index.object_store.url` | Supported | Reads `<prefix>/version.json` + `<prefix>/full_index.tar.zst` via `object_store` with ETag and optional SHA-256 verification. Default builds enable the `"gcp"` feature (**GCS `gs://...`** only); authenticated `s3://...` requires adding `"aws"` in `uniques-http-api/Cargo.toml` (use `"http"` for public HTTPS archive URLs). |
 | `"http"` | `index.http.url` | Not supported | Plain unauthenticated HTTP `GET` of a `.tar.zst` archive (no cloud SDK or credentials). |
 
 See [CLI reference — `uniques-http-api`](docs/cli-reference.md#uniques-http-api) for the full configuration reference (including `[formats]`, `[collections]`, `[cards]`, and `[artists]`).

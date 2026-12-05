@@ -16,11 +16,12 @@ enabled = false
 # url = "https://storage.googleapis.com/taum-reunion-public/index/full_index.tar.zst"
 
 [cards]
-# Maximum size to POST /api/v2/cards (same params as GET, in the body) -- 0 = keep 2MiB default
+# Maximum body size for POST /api/v2/cards, /api/v2/search, and /api/v2/search/facets
+# (same params as GET, in the body) -- 0 = keep 2 MiB default
 max_post_payload_bytes = 0
 
 [collections]
-# Cache maximum size (32 MiB)
+# Cache maximum size (32 MB; 32_000_000 bytes)
 max_memory_bytes = 32_000_000
 # Time before cleaning collection after initial POST -- 0 = no limit
 time_to_live_secs = 0
@@ -42,7 +43,7 @@ max_post_payload_bytes = 0
 #
 # [formats.source]
 # type = "disk"
-# path = "./uniques-http-api/formats"
+# path = "./formats"
 #
 # Or pull the manifest (and sibling format files) over HTTP instead of from disk:
 # [formats.source]
