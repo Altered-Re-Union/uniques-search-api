@@ -8,7 +8,9 @@ It is intentionally separate from the **prod** `Dockerfile` at the repo root (th
 Run multi-stage build that bakes the binary). This dev image instead expects the
 workspace source bind-mounted at `/app` and runs `cargo run` (so source edits are live),
 and its entrypoint downloads the prebuilt card index into `/app/build` on first start
-(the server loads it from disk via `index.source = "disk"` and doesn't fetch it itself).
+when using a local source (`disk`/`archive`, respecting `INDEX_PATH` and `INDEX__PATH`,
+accepting both `.tar.zst` files and unpacked directories). When `INDEX__SOURCE` is set
+to `http` or `object_store`, the download is skipped so the server fetches the index itself.
 
 The orchestrator builds it with `docker/dev/` as the build context, bind-mounts the repo
 at `/app`, keeps `target/` and `build/` in volumes, and exposes the server (default port

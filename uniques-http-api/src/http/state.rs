@@ -109,14 +109,16 @@ impl ServerState {
     /// Wrap loaded app state with minimal settings for integration tests (formats disabled).
     pub fn for_test(app: AppState) -> Self {
         use crate::config::{
-            ArtistsSettings, CardsSettings, CollectionsSettings, HttpIndexSettings, IndexSettings, IndexSourceKind,
-            ObjectStoreSettings, ReloadSettings, ServerSettings, Settings,
+            ArtistsSettings, CardsSettings, CollectionsSettings, HttpIndexSettings, HttpSettings,
+            IndexSettings, IndexSourceKind, ObjectStoreSettings, ReloadSettings, ServerSettings,
+            Settings,
         };
 
         Self {
             app: Arc::new(app),
             settings: Arc::new(Settings {
                 server: ServerSettings { port: 8080 },
+                http: HttpSettings::default(),
                 index: IndexSettings {
                     source: IndexSourceKind::Disk,
                     path: None,

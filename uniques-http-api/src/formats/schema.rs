@@ -51,6 +51,18 @@ pub struct FormatDefinition {
     pub excluded_sets: Vec<String>,
     #[serde(default)]
     pub excluded_refs: Vec<String>,
+    /// Optional explicit override for Include-mode non-unique legality (`SA-013`).
+    ///
+    /// - `Some(true)`: leave all non-unique prints unfiltered and legal in `legalFormats`
+    ///   (even if `included_refs` happens to include a non-unique reference).
+    /// - `Some(false)`: strictly filter non-unique prints to those listed in `included_refs`
+    ///   (allowing a unique-only allowlist format to exclude all non-uniques).
+    /// - `None` (omitted, v1 default): fall back to the legacy heuristic
+    ///   `nonunique_bitmap.is_empty() && !unique_bitmap.is_empty()`.
+    ///
+    /// Rejected on Exclude-mode formats (`excluded_sets` / `excluded_refs`).
+    #[serde(default)]
+    pub allow_all_nonuniques: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,5 +139,24 @@ mod tests {
             ..Default::default()
         };
         assert!(both.mode().is_err());
+    }
+
+    #[test]
+    fn allow_all_nonuniques_deserializes_as_optional() {
+        let omitted: FormatDefinition =
+            serde_json::from_str(r#"{"id":"a","version":1,"included_refs":["r"]}"#).unwrap();
+        assert_eq!(omitted.allow_all_nonuniques, None);
+
+        let explicit_false: FormatDefinition = serde_json::from_str(
+            r#"{"id":"a","version":1,"included_refs":["r"],"allow_all_nonuniques":false}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit_false.allow_all_nonuniques, Some(false));
+
+        let explicit_true: FormatDefinition = serde_json::from_str(
+            r#"{"id":"a","version":1,"included_refs":["r"],"allow_all_nonuniques":true}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit_true.allow_all_nonuniques, Some(true));
     }
 }

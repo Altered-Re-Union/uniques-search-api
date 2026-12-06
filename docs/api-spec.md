@@ -60,7 +60,7 @@ Filters apply across **both** branches whenever meaningful. Requesting a value t
 | `faction[]` | `faction`, `factions[]`, `factions` | repeated / CSV | `faction[]=AX&faction[]=NE` | Playable factions (`AX`, `BR`, `LY`, `MU`, `OR`, `YZ`) plus neutral **`NE`** (non-unique tokens/neutral cards). `400` on unknown code. |
 | `set[]` | `set`, `cardSet[]`, `cardSet`, `edition[]`, `edition` | repeated / CSV | `edition[]=CORE,ALIZE` | Set reference codes (`CORE`, `COREKS`, `ALIZE`, …) or display codes (`BTG`, `TBF`, `WFM`, …; `BTG` expands to `CORE` + `COREKS`). Unknown codes match 0 cards. |
 | `rarity[]` | `rarity` | repeated / CSV | `rarity[]=COMMON,RARE` | `C` / `COMMON`, `R` / `RARE`, `E` / `EXALTED`, `U` / `UNIQUE` (case-insensitive). `400` on unknown rarity. |
-| `cardType[]` | `cardType`, `type[]`, `type`, `cardTypes[]` | repeated / CSV | `cardType[]=SPELL` | Card type references (`CHARACTER`, `SPELL`, `LANDMARK_PERMANENT` or alias `PERMANENT`, `EXPEDITION_PERMANENT`, `HERO`, `TOKEN`, …). |
+| `cardType[]` | `cardType`, `type[]`, `type`, `cardTypes[]` | repeated / CSV | `cardType[]=SPELL` | Card type references (`CHARACTER`, `SPELL`, `LANDMARK_PERMANENT`, `EXPEDITION_PERMANENT`, `HERO`, `TOKEN`, …). Legacy alias `PERMANENT` maps **only** to `LANDMARK_PERMANENT` (preserving historical Set 1 naming aligned with `alteredcore-website`); pass `EXPEDITION_PERMANENT` explicitly to match Expedition Permanents. |
 | `subTypes[]` | `subTypes`, `cardSubTypes[]`, `cardSubTypes` | repeated / CSV | `subTypes[]=ELEMENTAL` | Card subtype references, OR-combined across both branches. |
 | `product[]` | `product` | repeated / CSV | `product[]=A` | Product letter: `B` (base/booster), `A` (alt-art), `P` (promo). `400` on unknown code. |
 | `variation[]` | `variation` | repeated / CSV | `variation[]=alt-art` | `standard` (`base`), `alt-art` (`altart`, `alt_art`, `alt`), `promo`, `serialized` (see [Variations](#variations)). `400` on unknown value. |
@@ -211,8 +211,8 @@ Each format file uses **either** include mode **or** exclude mode:
 
 | Mode | JSON fields | Query effect |
 | --- | --- | --- |
-| Include | `included_refs` (Unique and/or non-Unique references) | `AND` with matching bitmap; if the allowlist targets **only Uniques** (`frontier`: non-empty unique bitmap, empty non-unique bitmap), restricts Uniques while leaving non-Unique prints available (and legal in `legalFormats`). |
-| Exclude | `excluded_sets` (set codes), `excluded_refs` (card references) | `AND NOT` across **both** Unique and non-Unique branches. |
+| Include | `included_refs` (Unique and/or non-Unique references), optional `allow_all_nonuniques` (`bool`) | `AND` with matching bitmap. When `allow_all_nonuniques` is `true`, non-Unique prints stay unfiltered and legal in `legalFormats` even if `included_refs` includes non-Unique refs. When `false`, non-Unique prints are strictly filtered to `included_refs` (so a Unique-only list excludes all non-Uniques). When omitted (v1 default), falls back to the legacy heuristic: non-Uniques stay unfiltered iff `nonunique_bitmap` is empty and `unique_bitmap` is non-empty (e.g. `frontier`). |
+| Exclude | `excluded_sets` (set codes), `excluded_refs` (card references) | `AND NOT` across **both** Unique and non-Unique branches (`allow_all_nonuniques` is rejected on Exclude formats). |
 
 Errors: `400` for unknown format ID or when `[formats]` is disabled; `500` if a known format failed to load.
 
@@ -454,6 +454,8 @@ Card responses (`CardV2`) keep `artist` as the printed credit string and expose 
 
 Accepts optional `?kind=unified` or `?kind=all` (default — unified Unique + non-Unique catalog), `?kind=unique` (Unique-only catalog), or `?kind=nonunique` (non-Unique-only catalog). Pure parenthetical rules-reminder fragments are omitted, and trailing standalone reminders are stripped from `output` labels.
 
+Responses include `Cache-Control: public, max-age=300` and a scope- and snapshot-specific quoted `ETag` (e.g. `"all-<built_at>-<sha256_prefix>"`). Clients sending a matching `If-None-Match` (exact, weak `W/...`, comma-separated list, or `*`) receive **`304 Not Modified`** with an empty body and the same `ETag` / `Cache-Control` headers.
+
 Each item in `triggers`, `conditions`, and `output` includes `idGd`, `text`, `isEcho`, and `isMain`, plus optional fields omitted when `false`/empty: `spellOnly` (`true` when only `SPELL` non-Uniques carry the fragment), `cardTypes` (distinct card type references), and `duplicatedIdGd` (collapsed alias IDs).
 
 ```json
@@ -499,3 +501,14 @@ Liveness probe (`200 OK`):
 ```json
 { "message": "Hello World" }
 ```
+
+---
+
+## CORS Configuration
+
+By default (`http.cors_allowed_origins = []`), the API responds with permissive CORS headers (`Access-Control-Allow-Origin: *`) for local development and public read compatibility.
+
+To restrict browser origins in production (recommended when exposing `POST /api/v2/collection/{collection_id}`), configure an explicit allowlist via TOML or comma-separated environment variable (`HTTP__CORS_ALLOWED_ORIGINS="https://alteredcore.com,https://www.alteredcore.com"`):
+
+- Origins must be `http://` or `https://` `scheme://host[:port]` values with no trailing slash, path, query, fragment, userinfo, or `*` wildcard (validated at startup).
+- Requests from listed origins receive matching `Access-Control-Allow-Origin: <origin>`; non-listed origins omit `Access-Control-Allow-Origin` on both normal requests and `OPTIONS` preflight responses.

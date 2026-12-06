@@ -238,6 +238,7 @@ cargo run -p uniques-http-api --release
 | TOML key | Env override (`__`) | Default (`default.toml`) | Description |
 | --- | --- | --- | --- |
 | `server.port` | `SERVER__PORT` | `8080` (`8234` in `local.toml.example`) | TCP port bound on `0.0.0.0` |
+| `http.cors_allowed_origins` | `HTTP__CORS_ALLOWED_ORIGINS` | `[]` | Allowed CORS `Origin` values (`scheme://host[:port]`, no trailing slash or `*`). Accepts a TOML array or comma-separated string env var. Empty = permissive (`*`). |
 | `index.source` | `INDEX__SOURCE` | `"disk"` | One of `"disk"`, `"archive"`, `"object_store"`, `"http"` |
 | `index.path` | `INDEX__PATH` | `"./build/full_index.tar.zst"` | Local `.tar.zst` archive or unpacked index directory (required for `disk` / `archive`) |
 | `index.object_store.url` | `INDEX__OBJECT_STORE__URL` | `""` | Cloud store prefix URL (`gs://...`) holding `version.json` + `full_index.tar.zst` (required for `object_store`; default builds compile only `object_store`'s `"gcp"` feature — authenticated `s3://...` requires enabling `"aws"` in `uniques-http-api/Cargo.toml`, or use `index.source = "http"` for public HTTPS archives) |

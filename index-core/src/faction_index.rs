@@ -66,7 +66,7 @@ impl FactionIndexBuilder {
             Some(faction) => {
                 self.buckets
                     .entry(faction)
-                    .or_insert_with(RoaringBitmap::new)
+                    .or_default()
                     .insert(card_index);
             }
             None => self.unknown_count += 1,

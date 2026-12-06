@@ -52,6 +52,10 @@ impl BitmapStore {
         self.map.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &RoaringBitmap)> {
         self.map.iter()
     }

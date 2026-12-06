@@ -10,6 +10,7 @@
 //!   `/api/v2/effects/filtered`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -17,6 +18,7 @@ use index_core::bitmap::EffectLine;
 use index_core::effect_text::{is_pure_reminder_translations, EffectElementType};
 use index_core::idgd_collapse::IdGdAliasMap;
 use roaring::RoaringBitmap;
+use sha2::{Digest, Sha256};
 
 use crate::http::api::cards::models::{AbilityFilters, IdGdSelector};
 use crate::http::api::effects::list::{
@@ -166,6 +168,19 @@ pub struct UnifiedEffectIndex {
     effects_body: Arc<Bytes>,
     /// Pre-serialized JSON body for `GET /api/v2/effects?kind=nonunique`.
     nonunique_effects_body: Arc<Bytes>,
+    /// Precomputed quoted strong `ETag` values for `all`, `unique`, and `nonunique` scopes.
+    effects_etag: String,
+    unique_effects_etag: String,
+    nonunique_effects_etag: String,
+}
+
+fn compute_effects_etag(scope: &str, built_at_secs: u64, body: &[u8]) -> String {
+    let digest = Sha256::digest(body);
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    format!("\"{scope}-{built_at_secs}-{hex}\"")
 }
 
 impl UnifiedEffectIndex {
@@ -262,6 +277,15 @@ impl UnifiedEffectIndex {
             None => (Arc::clone(unique.effects_body()), empty_nu_body()),
         };
 
+        let unique_ver = unique.manifest.built_at_secs;
+        let nu_ver = nonunique.map_or(0, |nu| nu.built_at_secs);
+        let effective_ver = unique_ver.max(nu_ver);
+        let effects_etag = compute_effects_etag("all", effective_ver, &effects_body);
+        let unique_effects_etag =
+            compute_effects_etag("unique", unique_ver, unique.effects_body());
+        let nonunique_effects_etag =
+            compute_effects_etag("nonunique", nu_ver, &nonunique_effects_body);
+
         Self {
             id_to_type,
             unique_ids_by_type,
@@ -270,6 +294,9 @@ impl UnifiedEffectIndex {
             nu_max_main_lines,
             effects_body,
             nonunique_effects_body,
+            effects_etag,
+            unique_effects_etag,
+            nonunique_effects_etag,
         }
     }
 
@@ -279,6 +306,18 @@ impl UnifiedEffectIndex {
 
     pub fn nonunique_effects_body(&self) -> &Arc<Bytes> {
         &self.nonunique_effects_body
+    }
+
+    pub fn effects_etag(&self) -> &str {
+        &self.effects_etag
+    }
+
+    pub fn unique_effects_etag(&self) -> &str {
+        &self.unique_effects_etag
+    }
+
+    pub fn nonunique_effects_etag(&self) -> &str {
+        &self.nonunique_effects_etag
     }
 
     /// Highest 1-based main effect line number supported across unique (`3`) and non-unique prints.

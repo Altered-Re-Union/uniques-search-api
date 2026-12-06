@@ -352,12 +352,16 @@ impl NonUniqueIndexBuilder {
         }
 
         if let (Some(mc), Some(rc)) = (record.main_cost, record.recall_cost) {
-            if mc == rc {
-                self.cost_equal.insert(print_index);
-            } else if mc > rc {
-                self.cost_main_higher.insert(print_index);
-            } else {
-                self.cost_recall_higher.insert(print_index);
+            match mc.cmp(&rc) {
+                std::cmp::Ordering::Equal => {
+                    self.cost_equal.insert(print_index);
+                }
+                std::cmp::Ordering::Greater => {
+                    self.cost_main_higher.insert(print_index);
+                }
+                std::cmp::Ordering::Less => {
+                    self.cost_recall_higher.insert(print_index);
+                }
             }
         }
 

@@ -66,7 +66,11 @@ export const FACTIONS = ['AX', 'BR', 'LY', 'MU', 'OR', 'YZ'] as const;
 
 export type FactionCode = (typeof FACTIONS)[number];
 
-/** Source set codes for merged ALL_SETS index (merge `--sets` order). */
+/**
+ * Source set codes for merged ALL_SETS unique index (merge `--sets` order).
+ * Note: `FUGUE` is intentionally omitted until unique `FUGUE` cards exist in the
+ * unique catalog (passing an absent set code to `/api/v2/cards` returns `400`).
+ */
 export const SOURCE_SETS = [
   'COREKS',
   'CORE',

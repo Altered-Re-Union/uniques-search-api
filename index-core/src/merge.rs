@@ -481,15 +481,14 @@ fn copy_range(src_path: &Path, src_off: u64, dest: &mut File, dest_off: u64, len
     Ok(())
 }
 
+type MergedIdGdMeta =
+    BTreeMap<u32, (String, BTreeMap<String, crate::card::LocaleText>, EffectRegionFlags)>;
+
 fn merge_id_gd(
     out: &Path,
     plan: &MergePlan,
     sources: &[SourceIndex],
-) -> Result<(
-    usize,
-    BTreeMap<u32, u64>,
-    BTreeMap<u32, (String, BTreeMap<String, crate::card::LocaleText>, EffectRegionFlags)>,
-)> {
+) -> Result<(usize, BTreeMap<u32, u64>, MergedIdGdMeta)> {
     let out_dir = out.join("id_gd");
     fs::create_dir_all(&out_dir)?;
 

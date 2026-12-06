@@ -17,21 +17,26 @@ pub enum FormatLoadStatus {
         negated: bool,
         bitmap: RoaringBitmap,
         nonunique_bitmap: RoaringBitmap,
+        /// When `true` on an Include format (`negated == false`), non-unique prints stay
+        /// unfiltered and receive this format ID in `legalFormats`. Derived from optional
+        /// `FormatDefinition::allow_all_nonuniques`, defaulting to the legacy
+        /// `nonunique_bitmap.is_empty() && !bitmap.is_empty()` heuristic when omitted.
+        allow_all_nonuniques: bool,
     },
     Failed,
 }
 
 impl FormatLoadStatus {
-    /// True when an Include format (`negated == false`) lists only Uniques (e.g. `frontier`),
-    /// meaning it restricts Uniques while non-Unique cards remain available normally.
+    /// True when an Include format (`negated == false`) leaves non-Unique cards unfiltered
+    /// (e.g. `frontier` via legacy unique-only heuristic or explicit `allow_all_nonuniques: true`).
     pub fn is_unique_only_include(&self) -> bool {
         matches!(
             self,
             FormatLoadStatus::Ready {
                 negated: false,
-                bitmap,
-                nonunique_bitmap,
-            } if nonunique_bitmap.is_empty() && !bitmap.is_empty()
+                allow_all_nonuniques: true,
+                ..
+            }
         )
     }
 }
@@ -374,6 +379,7 @@ fn merge_loaded_results(results: Vec<LoadedEntryResult>) -> FormatIndex {
                             negated: built.negated,
                             bitmap: built.unique,
                             nonunique_bitmap: built.nonunique,
+                            allow_all_nonuniques: built.allow_all_nonuniques,
                         },
                     },
                 );
@@ -607,5 +613,57 @@ mod tests {
             FormatLoadStatus::Ready { .. }
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_allow_all_nonuniques_controls_nonunique_filtering_and_legality() {
+        let mut formats = FormatIndex::empty();
+        let unique_bmp = RoaringBitmap::from_iter([0]);
+        let mixed_nu_bmp = RoaringBitmap::from_iter([1]);
+
+        formats.by_id.insert(
+            "strict_uniques".into(),
+            LoadedFormat {
+                id: "strict_uniques".into(),
+                status: FormatLoadStatus::Ready {
+                    negated: false,
+                    bitmap: unique_bmp.clone(),
+                    nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: false,
+                },
+            },
+        );
+        formats.by_id.insert(
+            "open_nonuniques".into(),
+            LoadedFormat {
+                id: "open_nonuniques".into(),
+                status: FormatLoadStatus::Ready {
+                    negated: false,
+                    bitmap: unique_bmp,
+                    nonunique_bitmap: mixed_nu_bmp,
+                    allow_all_nonuniques: true,
+                },
+            },
+        );
+
+        assert!(!formats.get("strict_uniques").unwrap().status.is_unique_only_include());
+        assert!(formats.get("open_nonuniques").unwrap().status.is_unique_only_include());
+
+        let mut nu_strict = RoaringBitmap::from_iter([0, 1, 2]);
+        formats.apply_to_nonunique("strict_uniques", &mut nu_strict);
+        assert!(nu_strict.is_empty());
+
+        let mut nu_open = RoaringBitmap::from_iter([0, 1, 2]);
+        formats.apply_to_nonunique("open_nonuniques", &mut nu_open);
+        assert_eq!(nu_open, RoaringBitmap::from_iter([0, 1, 2]));
+
+        assert_eq!(
+            formats.nonunique_legal_formats(0).unwrap(),
+            vec!["open_nonuniques".to_string()]
+        );
+        assert_eq!(
+            formats.nonunique_legal_formats(1).unwrap(),
+            vec!["open_nonuniques".to_string()]
+        );
     }
 }

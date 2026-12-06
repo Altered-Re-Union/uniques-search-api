@@ -1248,6 +1248,7 @@ mod tests {
                 negated: false,
                 bitmap: RoaringBitmap::new(),
                 nonunique_bitmap: RoaringBitmap::new(),
+                allow_all_nonuniques: false,
             },
         );
         let mut params: QueryMultiMap = HashMap::new();

@@ -11,6 +11,7 @@ pub struct BuiltFormatBitmaps {
     pub negated: bool,
     pub unique: RoaringBitmap,
     pub nonunique: RoaringBitmap,
+    pub allow_all_nonuniques: bool,
 }
 
 /// Resolve mixed unique and non-unique references strictly in O(1) per reference using the
@@ -52,13 +53,22 @@ pub fn build_format_bitmap(
     match def.mode().map_err(|e| anyhow!(e))? {
         FormatMode::Include => {
             let (unique, nonunique) = resolve_mixed_refs(index, nonunique, &def.included_refs)?;
+            let allow_all_nonuniques = def
+                .allow_all_nonuniques
+                .unwrap_or_else(|| nonunique.is_empty() && !unique.is_empty());
             Ok(BuiltFormatBitmaps {
                 negated: false,
                 unique,
                 nonunique,
+                allow_all_nonuniques,
             })
         }
         FormatMode::Exclude => {
+            if def.allow_all_nonuniques.is_some() {
+                return Err(anyhow!(
+                    "allow_all_nonuniques is only supported for include-mode formats"
+                ));
+            }
             let mut unique = RoaringBitmap::new();
             let mut nonunique_bmp = RoaringBitmap::new();
             if !def.excluded_sets.is_empty() {
@@ -85,6 +95,7 @@ pub fn build_format_bitmap(
                 negated: true,
                 unique,
                 nonunique: nonunique_bmp,
+                allow_all_nonuniques: false,
             })
         }
     }
@@ -208,5 +219,41 @@ mod tests {
         assert!(built.negated);
         assert_eq!(built.unique.len(), 5);
         assert!(built.nonunique.is_empty());
+        assert!(!built.allow_all_nonuniques);
+    }
+
+    #[test]
+    fn allow_all_nonuniques_overrides_include_heuristic_and_rejects_exclude() {
+        let index = test_index();
+
+        let default_unique_only = FormatDefinition {
+            id: "frontier".into(),
+            version: 1,
+            included_refs: vec!["ALT_CORE_B_AX_01_U_1".into()],
+            ..Default::default()
+        };
+        assert!(build_format_bitmap(&index, None, &default_unique_only)
+            .unwrap()
+            .allow_all_nonuniques);
+
+        let strict_unique_only = FormatDefinition {
+            id: "strict-uniques".into(),
+            version: 1,
+            included_refs: vec!["ALT_CORE_B_AX_01_U_1".into()],
+            allow_all_nonuniques: Some(false),
+            ..Default::default()
+        };
+        assert!(!build_format_bitmap(&index, None, &strict_unique_only)
+            .unwrap()
+            .allow_all_nonuniques);
+
+        let exclude_with_flag = FormatDefinition {
+            id: "bad-exclude".into(),
+            version: 1,
+            excluded_sets: vec![SET_CORE.into()],
+            allow_all_nonuniques: Some(true),
+            ..Default::default()
+        };
+        assert!(build_format_bitmap(&index, None, &exclude_with_flag).is_err());
     }
 }

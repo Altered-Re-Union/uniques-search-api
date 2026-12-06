@@ -1,5 +1,5 @@
 use axum::extract::{RawQuery, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
@@ -14,22 +14,65 @@ use crate::index::unified_effects::{ReachableIdGdQuery, Region};
 use super::filtered::{other_two_buckets, parse_editing};
 use super::models::EffectsFilteredResponse;
 
+const EFFECTS_CACHE_CONTROL: &str = "public, max-age=300";
+
+/// RFC 9110 §13.1.2 weak entity-tag comparison for `If-None-Match`.
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let target = current_etag.strip_prefix("W/").unwrap_or(current_etag).trim();
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| {
+            raw.split(',').any(|token| {
+                let candidate = token.trim();
+                candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate).trim() == target
+            })
+        })
+}
+
 pub async fn get_effects_v2(
     State(server): State<ServerState>,
+    headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> ApiResult<Response> {
     let params = parse_query_multimap(query.as_deref())?;
     let scope = parse_kind(&params)?;
     let snapshot = server.app.snapshot();
-    let body = match scope {
-        KindFilter::UniqueOnly => snapshot.index.effects_body().as_ref().clone(),
-        KindFilter::NonUniqueOnly => snapshot.effects.nonunique_effects_body().as_ref().clone(),
-        KindFilter::All => snapshot.effects.effects_body().as_ref().clone(),
+    let (body, etag) = match scope {
+        KindFilter::UniqueOnly => (
+            snapshot.index.effects_body(),
+            snapshot.effects.unique_effects_etag(),
+        ),
+        KindFilter::NonUniqueOnly => (
+            snapshot.effects.nonunique_effects_body(),
+            snapshot.effects.nonunique_effects_etag(),
+        ),
+        KindFilter::All => (
+            snapshot.effects.effects_body(),
+            snapshot.effects.effects_etag(),
+        ),
     };
+
+    if if_none_match_matches(&headers, etag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, EFFECTS_CACHE_CONTROL),
+            ],
+        )
+            .into_response());
+    }
+
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        body,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, EFFECTS_CACHE_CONTROL),
+        ],
+        body.as_ref().clone(),
     )
         .into_response())
 }

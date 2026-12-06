@@ -106,7 +106,7 @@ Both unique and non-unique prints decompose abilities into shared positive `idGd
 `FormatIndex` (`uniques-http-api/src/formats/`) and `CollectionStore` (`uniques-http-api/src/collections/`) each hold **paired `{ unique, nonunique }` Roaring bitmaps**:
 
 - **Exclude formats** (`negated: true`, `excluded_sets` / `excluded_refs`): subtract matching bits from **both** unique and non-unique branches (`*bitmap -= excluded`).
-- **Include formats** (`negated: false`, `included_refs`): intersect allowed bits (`*bitmap &= allowed`). When an allowlist format targets **only Uniques** (`!negated && nonunique_bitmap.is_empty() && !unique_bitmap.is_empty()`, e.g. `frontier`), `FormatIndex::is_unique_only_include()` restricts the unique branch while leaving non-unique prints unfiltered (and includes that format in non-unique `legalFormats`).
+- **Include formats** (`negated: false`, `included_refs`, optional `allow_all_nonuniques`): intersect allowed bits (`*bitmap &= allowed`). Explicit `allow_all_nonuniques: true` leaves non-unique prints unfiltered (and includes that format in non-unique `legalFormats`); `false` strictly filters non-uniques to `included_refs`; when omitted (v1 default), falls back to the legacy heuristic `!negated && nonunique_bitmap.is_empty() && !unique_bitmap.is_empty()` (e.g. `frontier`), checked via `FormatLoadStatus::is_unique_only_include()`.
 - **Named collections** (`POST /api/v2/collection/{id}`): `index_core::refs_bitmap::build_bitmaps_from_mixed_ref_strs` resolves mixed unique and non-unique reference lists into `CollectionBitmaps { unique, nonunique }` cached in memory (`mini_moka`), intersecting both branches on `/api/v2/search` and `.unique` on `/api/v2/cards`.
 
 ### 5. Single-seam atomic assembly via `QuerySnapshot`

@@ -7,6 +7,7 @@
 //! variations apply to non-uniques), and global sorting across both branches without sorting raw
 //! card vectors per request.
 
+use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 
@@ -134,7 +135,8 @@ fn respond_search(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
         req.limit,
     );
 
-    let mut cards = Vec::with_capacity(picked.len());
+    let picked_len = picked.len();
+    let mut cards = Vec::with_capacity(picked_len);
     for item in picked {
         match item {
             PickedCard::NonUnique(print_index) => {
@@ -151,14 +153,9 @@ fn respond_search(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
         }
     }
 
-    let next_cursor = if req.page.is_none()
-        && !cards.is_empty()
-        && (offset as u64) + (cards.len() as u64) < total
-    {
-        Some((offset as u64) + (cards.len() as u64))
-    } else {
-        None
-    };
+    // Advance cursor by `picked_len` (not `cards.len()`) so a skipped hydration entry can never
+    // stall cursor pagination on the same offset.
+    let next_cursor = compute_next_cursor(req.page, offset, picked_len, total);
 
     Ok(Json(SearchResponse {
         iter: SearchIter {
@@ -633,8 +630,8 @@ fn page_by_family_sort(
             break;
         };
 
-        let ord = match catalog.family_for_bit(u_range.start) {
-            Ok(fam) => compare_nu_vs_family(nu_ref, nu_idx, catalog, fam, &sort.field, sort.dir),
+        let ord = match catalog.family_index_for_bit(u_range.start) {
+            Ok(fam_idx) => compare_nu_vs_family(nu_ref, nu_idx, unique, fam_idx, &sort.field, sort.dir),
             Err(_) => Ordering::Less,
         };
 
@@ -685,11 +682,13 @@ fn page_by_family_sort(
 fn compare_nu_vs_family(
     nu: &NonUniqueQueryIndex,
     nu_idx: u32,
-    catalog: &index_core::catalog::Catalog,
-    fam: &index_core::catalog::FamilyEntry,
+    unique: &UniquesIndex,
+    fam_idx: usize,
     field: &SortField,
     dir: SortDir,
 ) -> Ordering {
+    let catalog = unique.catalog();
+    let fam = &catalog.families[fam_idx];
     let nu_ref = nu.catalog.reference_for_index(nu_idx).unwrap_or("");
     let nu_meta: Option<&NonUniquePrintMeta> = nu.print_for(nu_idx);
     let nu_set = nu_meta.map(|m| m.set.as_str()).unwrap_or("");
@@ -781,16 +780,24 @@ fn compare_nu_vs_family(
                 })
                 .map(String::as_str)
                 .unwrap_or(nu_ref);
-            let u_raw = fam
-                .name
-                .get(locale.as_str())
-                .or_else(|| fam.name.get("en_US"))
-                .or_else(|| fam.name.values().next())
-                .map(String::as_str)
-                .unwrap_or("");
-            let u_name = normalize_name_for_search(u_raw);
+            let u_name: Cow<'_, str> = match unique
+                .family_sort_index()
+                .normalized_name(locale.as_str(), fam_idx)
+            {
+                Some(cached) => Cow::Borrowed(cached),
+                None => {
+                    let u_raw = fam
+                        .name
+                        .get(locale.as_str())
+                        .or_else(|| fam.name.get("en_US"))
+                        .or_else(|| fam.name.values().next())
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    Cow::Owned(normalize_name_for_search(u_raw))
+                }
+            };
             let ord = (nu_name, set_release_rank(nu_set), nu_ref).cmp(&(
-                u_name.as_str(),
+                u_name.as_ref(),
                 set_release_rank(u_set),
                 fam.first_reference.as_str(),
             ));
@@ -1082,6 +1089,24 @@ fn parse_rarities(params: &QueryMultiMap) -> ApiResult<Vec<String>> {
     Ok(out)
 }
 
+fn compute_next_cursor(
+    page: Option<u32>,
+    offset: usize,
+    picked_len: usize,
+    total: u64,
+) -> Option<u64> {
+    if page.is_some() || picked_len == 0 {
+        return None;
+    }
+    let next = (offset as u64).saturating_add(picked_len as u64);
+    (next < total).then_some(next)
+}
+
+/// Parse `cardType[]` / `type[]` values into canonical uppercase type codes.
+///
+/// Legacy `PERMANENT` maps strictly to `LANDMARK_PERMANENT` (matching Altered Set 1 naming and
+/// `alteredcore-website`'s `card-filters.ts` / `altered.json` contract); callers wanting
+/// Expedition Permanents pass `EXPEDITION_PERMANENT` explicitly.
 fn parse_card_types(params: &QueryMultiMap) -> Vec<String> {
     let mut out = Vec::new();
     for v in collect_multi_values(
@@ -1178,7 +1203,7 @@ pub(crate) fn parse_kind(params: &QueryMultiMap) -> ApiResult<KindFilter> {
 
 #[cfg(test)]
 mod tests {
-    use super::window_across;
+    use super::{compute_next_cursor, parse_card_types, window_across, QueryMultiMap};
     use roaring::RoaringBitmap;
 
     fn bitmap(values: impl IntoIterator<Item = u32>) -> RoaringBitmap {
@@ -1228,5 +1253,38 @@ mod tests {
         let default = window_across(&first, &second, 0, 10);
         let page_one = window_across(&first, &second, (1u32.saturating_sub(1) as u64) * 10, 10);
         assert_eq!(default, page_one);
+    }
+
+    #[test]
+    fn permanent_alias_maps_only_to_landmark_permanent_and_deduplicates() {
+        let mut params = QueryMultiMap::new();
+        params.insert(
+            "cardType[]".to_string(),
+            vec!["permanent".to_string(), "LANDMARK_PERMANENT".to_string()],
+        );
+        assert_eq!(
+            parse_card_types(&params),
+            vec!["LANDMARK_PERMANENT".to_string()]
+        );
+
+        params.insert(
+            "type[]".to_string(),
+            vec!["EXPEDITION_PERMANENT".to_string()],
+        );
+        let types = parse_card_types(&params);
+        assert!(types.contains(&"LANDMARK_PERMANENT".to_string()));
+        assert!(types.contains(&"EXPEDITION_PERMANENT".to_string()));
+        assert_eq!(types.len(), 2);
+    }
+
+    #[test]
+    fn compute_next_cursor_advances_by_picked_len_and_stops_at_total() {
+        // Even if a picked non-unique failed hydration (cards.len() < picked_len), advancing by
+        // picked_len guarantees pagination progresses past the skipped offset.
+        assert_eq!(compute_next_cursor(None, 0, 10, 25), Some(10));
+        assert_eq!(compute_next_cursor(None, 10, 10, 25), Some(20));
+        assert_eq!(compute_next_cursor(None, 20, 5, 25), None);
+        assert_eq!(compute_next_cursor(None, 0, 0, 25), None);
+        assert_eq!(compute_next_cursor(Some(1), 0, 10, 25), None);
     }
 }

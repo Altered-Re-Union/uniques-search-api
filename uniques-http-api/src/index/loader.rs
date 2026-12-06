@@ -278,6 +278,21 @@ pub struct FamilySortIndex {
     pub collector_asc: Vec<FamilySpanRange>,
     pub reference_asc: Vec<FamilySpanRange>,
     pub name_asc_by_locale: BTreeMap<String, Vec<FamilySpanRange>>,
+    /// Pre-normalized family names (`normalize_name_for_search`) indexed by `catalog.families`
+    /// position for each locale (reused in unified `sort=name` two-way merge without per-compare
+    /// NFD normalization / `String` allocation).
+    pub normalized_names_by_locale: BTreeMap<String, Vec<String>>,
+}
+
+impl FamilySortIndex {
+    pub fn normalized_name(&self, locale: &str, family_index: usize) -> Option<&str> {
+        self.normalized_names_by_locale
+            .get(locale)
+            .or_else(|| self.normalized_names_by_locale.get("en_US"))
+            .or_else(|| self.normalized_names_by_locale.values().next())
+            .and_then(|names| names.get(family_index))
+            .map(String::as_str)
+    }
 }
 
 fn family_set_code<'a>(catalog: &'a Catalog, family: &'a index_core::catalog::FamilyEntry) -> &'a str {
@@ -422,6 +437,7 @@ pub fn build_family_sort_index(catalog: &Catalog) -> FamilySortIndex {
     }
 
     let mut name_asc_by_locale = BTreeMap::new();
+    let mut normalized_names_by_locale = BTreeMap::new();
     for locale in locales {
         let normalized: Vec<String> = catalog
             .families
@@ -454,9 +470,10 @@ pub fn build_family_sort_index(catalog: &Catalog) -> FamilySortIndex {
                 ))
         });
         name_asc_by_locale.insert(
-            locale,
+            locale.clone(),
             loc_indices.iter().map(|&i| family_range(&catalog.families[i])).collect(),
         );
+        normalized_names_by_locale.insert(locale, normalized);
     }
 
     FamilySortIndex {
@@ -465,6 +482,7 @@ pub fn build_family_sort_index(catalog: &Catalog) -> FamilySortIndex {
         collector_asc,
         reference_asc,
         name_asc_by_locale,
+        normalized_names_by_locale,
     }
 }
 
@@ -1475,5 +1493,29 @@ mod tests {
         let err = load_stats(&storage, &summary).unwrap_err();
         assert!(err.to_string().contains("out of range"), "got: {err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn family_sort_index_caches_normalized_names_by_locale() {
+        let mut fam = test_family_entry_with_set(0, 1, "AX_01", SET_CORE);
+        fam.name
+            .insert("en_US".to_string(), "Kelon Elemental".to_string());
+        fam.name
+            .insert("fr_FR".to_string(), "Élémentaire de Kélon".to_string());
+        let catalog = Catalog {
+            set: "ALL_SETS".to_string(),
+            faction_order: vec![],
+            families: vec![fam],
+            total_bit_span: 1,
+        };
+        let sort = build_family_sort_index(&catalog);
+        assert_eq!(sort.normalized_name("en_US", 0), Some("kelon elemental"));
+        assert_eq!(
+            sort.normalized_name("fr_FR", 0),
+            Some("elementaire de kelon")
+        );
+        // Unknown locale falls back to en_US.
+        assert_eq!(sort.normalized_name("de_DE", 0), Some("kelon elemental"));
+        assert_eq!(sort.normalized_name("en_US", 1), None);
     }
 }

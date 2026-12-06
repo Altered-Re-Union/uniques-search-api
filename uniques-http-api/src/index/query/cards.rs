@@ -1771,6 +1771,7 @@ mod tests {
                     negated: false,
                     bitmap: allowed,
                     nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: true,
                 },
             },
         );
@@ -1810,6 +1811,7 @@ mod tests {
                     negated: true,
                     bitmap: excluded,
                     nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: false,
                 },
             },
         );
@@ -1877,6 +1879,7 @@ mod tests {
                     negated: false,
                     bitmap: allowed,
                     nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: true,
                 },
             },
         );

@@ -416,7 +416,7 @@ pub fn write_idgd_catalog(
             }
             let bytes = fs::metadata(&path)
                 .with_context(|| format!("stat {}", path.display()))?
-                .len() as u64;
+                .len();
             Ok(Some(BitmapMeta {
                 card_count: bmp.len(),
                 bitmap_bytes: bytes,
@@ -456,12 +456,9 @@ pub struct DedupAbilitiesSummary {
     pub id_gd_after: usize,
 }
 
-fn catalog_to_meta_and_sizes(
-    catalog: &IdGdCatalog,
-) -> (
-    BTreeMap<u32, (String, BTreeMap<String, LocaleText>, EffectRegionFlags)>,
-    BTreeMap<u32, u64>,
-) {
+type IdGdMetaMap = BTreeMap<u32, (String, BTreeMap<String, LocaleText>, EffectRegionFlags)>;
+
+fn catalog_to_meta_and_sizes(catalog: &IdGdCatalog) -> (IdGdMetaMap, BTreeMap<u32, u64>) {
     let mut meta = BTreeMap::new();
     let mut sizes = BTreeMap::new();
     for entry in &catalog.entries {

@@ -7,8 +7,8 @@ mod index;
 
 pub use collections::CollectionStore;
 pub use config::{
-    load_settings, ArtistsSettings, CollectionsSettings, FormatsSettings, FormatsSourceConfig, IndexSourceKind,
-    Settings,
+    load_settings, ArtistsSettings, CollectionsSettings, FormatsSettings, FormatsSourceConfig,
+    HttpSettings, IndexSourceKind, Settings,
 };
 pub use env::load_env;
 pub use formats::{load_format_index, spawn_formats_hot_reload, FormatIndex, FormatLoadStatus};
