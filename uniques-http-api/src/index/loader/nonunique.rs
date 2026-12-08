@@ -237,7 +237,7 @@ impl NonUniqueQueryIndex {
         let Some(q) = SearchQuery::parse(query) else {
             return self.all_prints();
         };
-        let ident = normalize_name_for_search(query.trim());
+        let ident = IdentNeedle::new(query);
         self.bitmap_where(|i| {
             self.name_search_keys
                 .get(i)
@@ -254,7 +254,7 @@ impl NonUniqueQueryIndex {
         let Some(q) = SearchQuery::parse(query) else {
             return self.all_prints();
         };
-        let ident = normalize_name_for_search(query.trim());
+        let ident = IdentNeedle::new(query);
         let empty = BTreeMap::new();
         self.bitmap_where(|i| {
             let names = self.name_search_keys.get(i).unwrap_or(&empty);
@@ -268,8 +268,9 @@ impl NonUniqueQueryIndex {
         })
     }
 
-    /// Reference or collector number contains `needle` (lowercased, as `normalize_name_for_search`).
-    fn ident_matches(&self, i: usize, needle: &str) -> bool {
+    /// Reference or collector number contains the needle (lowercased, as `normalize_name_for_search`).
+    fn ident_matches(&self, i: usize, ident: &IdentNeedle) -> bool {
+        let needle = ident.needle.as_str();
         if needle.is_empty() {
             return false;
         }
@@ -281,7 +282,11 @@ impl NonUniqueQueryIndex {
             .prints
             .get(i)
             .and_then(|p| p.collector_number.as_deref())
-            .is_some_and(|c| c.to_ascii_lowercase().contains(needle));
+            .is_some_and(|c| {
+                let c = c.to_ascii_lowercase();
+                c.contains(needle)
+                    || ident.without_faction.as_deref().is_some_and(|n| c.contains(n))
+            });
         ref_matches || col_matches
     }
 
@@ -636,6 +641,24 @@ fn compute_stat_missing(
         missing.insert(stat.to_string(), bmp);
     }
     missing
+}
+
+/// Lowercased reference / collector-number needle, plus its form without the faction segment
+/// printed on cards (`roc-ax-106-c` → `roc-106-c`), which the indexed collector numbers may lack.
+struct IdentNeedle {
+    needle: String,
+    without_faction: Option<String>,
+}
+
+impl IdentNeedle {
+    fn new(query: &str) -> Self {
+        let needle = normalize_name_for_search(query.trim());
+        let without_faction = index_core::path::split_collector_faction(&needle).map(|(n, _)| n);
+        Self {
+            needle,
+            without_faction,
+        }
+    }
 }
 
 fn insert_collector_key(map: &mut HashMap<String, Vec<u32>>, key: String, print_index: u32) {

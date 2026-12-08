@@ -1936,6 +1936,17 @@ FLEETING,Fleeting,Fugace,,,\n",
 
     let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=BTG-001").await;
     assert_eq!(b["cards"][0]["reference"], "ALT_CORE_B_AX_01_C");
+    // Printed collector codes with faction segment (`SET-FACTION-NUM...`) also match on /api/v2/search.
+    let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=BTG-AX-001").await;
+    assert_eq!(b["cards"][0]["reference"], "ALT_CORE_B_AX_01_C");
+    let (_, b) = get_json(&server, "/api/v2/search?q=BTG-AX-001").await;
+    assert_eq!(b["cards"][0]["reference"], "ALT_CORE_B_AX_01_C");
+    let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=TBF-LY-045").await;
+    let ly_refs: Vec<&str> = b["cards"].as_array().unwrap().iter().map(|c| c["reference"].as_str().unwrap()).collect();
+    assert!(ly_refs.contains(&"ALT_ALIZE_B_LY_39_U_1"), "TBF-LY-045 must match LY unique: {ly_refs:?}");
+    let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=TBF-BR-045").await;
+    let br_refs: Vec<&str> = b["cards"].as_array().unwrap().iter().map(|c| c["reference"].as_str().unwrap()).collect();
+    assert!(!br_refs.contains(&"ALT_ALIZE_B_LY_39_U_1"), "TBF-BR-045 must not match LY unique: {br_refs:?}");
     let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=BTG-186").await;
     assert_eq!(b["cards"][0]["reference"], "ALT_CORE_B_OR_31_C");
     let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=ROC-075").await;

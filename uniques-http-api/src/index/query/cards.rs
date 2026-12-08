@@ -2243,6 +2243,32 @@ mod tests {
     }
 
     #[test]
+    fn q_matches_printed_collector_code_with_faction() {
+        let state = test_state();
+        // Fixture family is AX: the code printed on the card is `BTG-AX-011-U-6`.
+        for (q, expected) in [("BTG-AX-011-U-6", 1), ("btg-ax-011-u-6", 1), ("BTG-BR-011-U-6", 0)] {
+            let mut params: QueryMultiMap = HashMap::new();
+            params.insert("q".to_string(), vec![q.to_string()]);
+            let req = parse_request(state.index().as_ref(), state.formats().as_ref(), false, &state.snapshot().collections, &params).unwrap();
+            let bmp = build_bitmap(state.index().as_ref(), state.formats().as_ref(), &state.snapshot().collections, &req).unwrap();
+            assert_eq!(bmp.len(), expected, "{q}");
+            if expected == 1 {
+                assert!(bmp.contains(5), "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn collector_number_filter_accepts_printed_code_with_faction() {
+        let state = test_state();
+        let mut params: QueryMultiMap = HashMap::new();
+        params.insert("collectorNumber[]".to_string(), vec!["BTG-AX-011-U-3".to_string()]);
+        let req = parse_request(state.index().as_ref(), state.formats().as_ref(), false, &state.snapshot().collections, &params).unwrap();
+        let bmp = build_bitmap(state.index().as_ref(), state.formats().as_ref(), &state.snapshot().collections, &req).unwrap();
+        assert_eq!(bmp.iter().collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[test]
     fn q_combines_with_other_filters_via_and() {
         let state = test_state();
         // "test card" alone matches all 10 (name substring); AND'd with recallCost==3 (only

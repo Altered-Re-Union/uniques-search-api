@@ -578,9 +578,18 @@ pub struct CollectorNumberKey {
     pub family_collector_number: String,
 }
 
+/// One family sharing a `CollectorNumberKey`, with its faction so a printed code carrying the
+/// faction (`ROC-AX-106-U-5`) can be checked against it.
+#[derive(Debug, Clone)]
+pub struct CollectorSpan {
+    pub start_bit: u32,
+    pub max_unique_id: u32,
+    pub faction: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CollectorNumberLookupIndex {
-    by_key: HashMap<CollectorNumberKey, Vec<FamilySpan>>,
+    by_key: HashMap<CollectorNumberKey, Vec<CollectorSpan>>,
 }
 
 impl CollectorNumberLookupIndex {
@@ -592,7 +601,7 @@ impl CollectorNumberLookupIndex {
         &self,
         set_code: &str,
         family_collector_number: &str,
-    ) -> Option<&[FamilySpan]> {
+    ) -> Option<&[CollectorSpan]> {
         let key = CollectorNumberKey {
             set_code: set_code.trim().to_ascii_uppercase(),
             family_collector_number: family_collector_number.trim().to_ascii_uppercase(),
@@ -606,9 +615,27 @@ impl CollectorNumberLookupIndex {
         family_collector_number: &str,
         unique_id: u32,
     ) -> Result<Vec<u32>, FamilyResolveError> {
+        self.resolve_all_in_faction(set_code, None, family_collector_number, unique_id)
+    }
+
+    /// Like `resolve_all`, restricted to families of `faction` when given (case-insensitive).
+    pub fn resolve_all_in_faction(
+        &self,
+        set_code: &str,
+        faction: Option<&str>,
+        family_collector_number: &str,
+        unique_id: u32,
+    ) -> Result<Vec<u32>, FamilyResolveError> {
         let Some(spans) = self.spans(set_code, family_collector_number) else {
             return Err(FamilyResolveError::NotFound);
         };
+        let spans: Vec<&CollectorSpan> = spans
+            .iter()
+            .filter(|span| faction.is_none_or(|f| span.faction.eq_ignore_ascii_case(f.trim())))
+            .collect();
+        if spans.is_empty() {
+            return Err(FamilyResolveError::NotFound);
+        }
         if unique_id == 0 {
             return Err(FamilyResolveError::Padding);
         }
@@ -639,7 +666,7 @@ impl CollectorNumberLookupIndex {
 /// through to `NotFound`, matching the `Option`-all-the-way-down tolerance the rest of this field
 /// uses.
 pub fn build_collector_number_lookup_index(catalog: &Catalog) -> CollectorNumberLookupIndex {
-    let mut by_key: HashMap<CollectorNumberKey, Vec<FamilySpan>> = HashMap::new();
+    let mut by_key: HashMap<CollectorNumberKey, Vec<CollectorSpan>> = HashMap::new();
     for family in &catalog.families {
         let (Some(set_code), Some(family_collector_number)) = (
             family.set.code.as_deref(),
@@ -651,9 +678,10 @@ pub fn build_collector_number_lookup_index(catalog: &Catalog) -> CollectorNumber
             set_code: set_code.trim().to_ascii_uppercase(),
             family_collector_number: family_collector_number.trim().to_ascii_uppercase(),
         };
-        by_key.entry(key).or_default().push(FamilySpan {
+        by_key.entry(key).or_default().push(CollectorSpan {
             start_bit: family.start_bit,
             max_unique_id: family.max_unique_id,
+            faction: family.faction.clone(),
         });
     }
     CollectorNumberLookupIndex { by_key }

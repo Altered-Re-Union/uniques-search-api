@@ -94,6 +94,30 @@ pub fn sort_key(parsed: &ParsedCardPath) -> CardPathSortKey {
     }
 }
 
+/// The code printed on a card carries the faction (`ROC-AX-106-U-5`), while the indexed
+/// `collectorNumberFormatted` is `SET-NUMBER-...` (`ROC-106-U-5`). When `code`'s second
+/// `-`-segment is a known faction code followed by a numeric segment, returns the code without
+/// that segment plus the faction (uppercased); `None` otherwise. Case of the rest is preserved.
+pub fn split_collector_faction(code: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = code.split('-').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let faction = parts[1].trim().to_ascii_uppercase();
+    let number = parts[2].trim();
+    if faction.len() != 2
+        || faction_rank(&faction) == 255
+        || number.is_empty()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut rest = Vec::with_capacity(parts.len() - 1);
+    rest.push(parts[0]);
+    rest.extend_from_slice(&parts[2..]);
+    Some((rest.join("-"), faction))
+}
+
 pub fn is_foiler_path(path: &Path) -> bool {
     path.to_string_lossy().contains("FOILER")
 }
@@ -197,6 +221,21 @@ mod tests {
         assert_eq!(parsed.family_number, "04");
         assert_eq!(parsed.unique_id, 10);
         assert_eq!(parsed.reference(), "ALT_COREKS_B_AX_04_U_10");
+    }
+
+    #[test]
+    fn split_collector_faction_strips_printed_faction() {
+        assert_eq!(
+            split_collector_faction("ROC-AX-106-U-5"),
+            Some(("ROC-106-U-5".to_string(), "AX".to_string()))
+        );
+        assert_eq!(
+            split_collector_faction("roc-ly-106"),
+            Some(("roc-106".to_string(), "LY".to_string()))
+        );
+        assert_eq!(split_collector_faction("BTG-011-U-5"), None);
+        assert_eq!(split_collector_faction("ROC-ZZ-106-U-5"), None);
+        assert_eq!(split_collector_faction("ROC-AX"), None);
     }
 
     #[test]
