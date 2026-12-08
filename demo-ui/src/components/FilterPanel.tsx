@@ -183,7 +183,7 @@ export function FilterPanel({
             type="text"
             value={filters.search}
             onChange={(e) => setFilters({ search: e.target.value })}
-            placeholder="Name substring, exact reference, or exact collector number"
+            placeholder="Name, reference, or collector number (e.g. ROC-AX-106-U-5)"
             className="mt-1 w-full rounded border border-slate-600 bg-slate-950 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-600 focus:border-sky-500 focus:outline-none"
           />
         </label>
@@ -191,7 +191,9 @@ export function FilterPanel({
           Sent as <code className="font-mono text-slate-400">q=…</code> — matches
           on character name (substring, e.g. <code className="font-mono text-slate-400">Kelon</code>),
           exact reference (e.g. <code className="font-mono text-slate-400">ALT_CYCLONE_B_BR_77_U_1787</code>),
-          or exact collector number (e.g. <code className="font-mono text-slate-400">BTG-011-U-5</code>).
+          or exact collector number, as printed on the card or not (e.g.{' '}
+          <code className="font-mono text-slate-400">ROC-AX-106-U-5</code> or{' '}
+          <code className="font-mono text-slate-400">BTG-011-U-5</code>).
         </p>
       </section>
 

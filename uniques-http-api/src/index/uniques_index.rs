@@ -10,7 +10,7 @@ use index_core::compact::{CompactCardView, RECORD_SIZE};
 use index_core::faction_index::Faction;
 use index_core::idgd_catalog::IdGdCatalog;
 use index_core::idgd_collapse::IdGdAliasMap;
-use index_core::path::parse_card_reference;
+use index_core::path::{parse_card_reference, split_collector_faction};
 use index_core::stat_index::StatField;
 use roaring::RoaringBitmap;
 
@@ -211,15 +211,18 @@ impl UniquesIndex {
             })
     }
 
-    /// Resolves an exact `collectorNumberFormatted` string (`SET-FAMILY-U-UID`, e.g.
-    /// `BTG-011-U-5`, case-insensitive) to a populated `card_index`. Uniques only — see
+    /// Resolves an exact collector number (`SET-FAMILY-U-UID`, e.g. `BTG-011-U-5`, or the code
+    /// as printed on the card, with the faction: `ROC-AX-106-U-5`; case-insensitive) to a
+    /// populated `card_index`. Uniques only — see
     /// `cli-indexer/plans/24-collector-number-ingestion.md`.
     pub fn resolve_card_index_by_collector_number(&self, s: &str) -> Result<u32, CardResolveError> {
-        let norm = s.trim().to_ascii_uppercase();
+        let (norm, faction) = normalize_collector_number(s);
         let parts: Vec<&str> = norm.split('-').collect();
         let [set_code, family_collector_number, rarity, unique_id_str] = parts.as_slice() else {
             return Err(CardResolveError::BadRequest {
-                message: format!("invalid collector number '{s}': expected SET-FAMILY-U-UID"),
+                message: format!(
+                    "invalid collector number '{s}': expected SET-FAMILY-U-UID or SET-FACTION-FAMILY-U-UID"
+                ),
             });
         };
         if *rarity != "U" {
@@ -240,7 +243,7 @@ impl UniquesIndex {
 
         let candidates = self
             .collector_number_lookup_index
-            .resolve_all(set_code, family_collector_number, unique_id)
+            .resolve_all_in_faction(set_code, faction.as_deref(), family_collector_number, unique_id)
             .map_err(|e| match e {
                 FamilyResolveError::NotFound => CardResolveError::NotFound {
                     message: format!("collector number not found: {s}"),
@@ -261,8 +264,11 @@ impl UniquesIndex {
     /// Resolves a full collector number (`SET-FAMILY-U-UID`) or a 2-part family collector prefix
     /// (`SET-FAMILY`, case-insensitive) to all populated matching `card_index` values across
     /// spans sharing the same `(set.code, collector_family_number)` (e.g. `CORE` + `COREKS`).
+    /// The printed forms with the faction (`ROC-AX-106-U-5`, `ROC-AX-106`) are accepted too and
+    /// only match families of that faction.
     pub fn resolve_card_indices_by_collector_number(&self, s: &str) -> Vec<u32> {
-        let norm = s.trim().to_ascii_uppercase();
+        let (norm, faction) = normalize_collector_number(s);
+        let faction = faction.as_deref();
         let parts: Vec<&str> = norm.split('-').collect();
         match parts.as_slice() {
             [set_code, family_collector_number, "U", unique_id_str] => {
@@ -273,7 +279,7 @@ impl UniquesIndex {
                     return Vec::new();
                 }
                 self.collector_number_lookup_index
-                    .resolve_all(set_code, family_collector_number, unique_id)
+                    .resolve_all_in_faction(set_code, faction, family_collector_number, unique_id)
                     .map(|idxs| {
                         idxs.into_iter()
                             .filter(|&idx| self.present_cards.contains(idx))
@@ -290,6 +296,9 @@ impl UniquesIndex {
                 };
                 let mut out = Vec::new();
                 for span in spans {
+                    if faction.is_some_and(|f| !span.faction.eq_ignore_ascii_case(f)) {
+                        continue;
+                    }
                     for idx in span.start_bit..span.start_bit + span.max_unique_id {
                         if self.present_cards.contains(idx) {
                             out.push(idx);
@@ -310,5 +319,15 @@ impl Drop for UniquesIndex {
             self.manifest.built_at_secs,
             self.index_dir.display(),
         );
+    }
+}
+
+/// Uppercased, trimmed collector number with a printed faction segment removed
+/// (`ROC-AX-106-U-5` → `ROC-106-U-5`, `Some("AX")`).
+fn normalize_collector_number(s: &str) -> (String, Option<String>) {
+    let norm = s.trim().to_ascii_uppercase();
+    match split_collector_faction(&norm) {
+        Some((stripped, faction)) => (stripped, Some(faction)),
+        None => (norm, None),
     }
 }

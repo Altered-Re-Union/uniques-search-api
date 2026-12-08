@@ -342,6 +342,14 @@ mod tests {
     }
 
     #[test]
+    fn family_collector_number_skips_printed_faction() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/card-json/ALT_COREKS_B_AX_06_U_5.json");
+        let mut card = load_card(&path, None).unwrap();
+        card.collector_number_formatted = Some("ROC-AX-106-U-5".to_string());
+        assert_eq!(family_collector_number(&card).as_deref(), Some("106"));
+    }
+
+    #[test]
     fn id_gds_per_effect_line_reads_all_nodes_on_each_display() {
         let json = r#"{
             "cardElements": [{
@@ -436,6 +444,10 @@ pub fn family_card_sub_types(card: &CardJson) -> Vec<FamilyCardSubType> {
 /// `cli-indexer/plans/24-collector-number-ingestion.md`.
 pub fn family_collector_number(card: &CardJson) -> Option<String> {
     let raw = card.collector_number_formatted.as_deref()?;
+    // Tolerate a printed-style value carrying the faction (`ROC-AX-106-U-5`).
+    let raw = crate::path::split_collector_faction(raw)
+        .map(|(stripped, _)| stripped)
+        .unwrap_or_else(|| raw.to_string());
     raw.split('-').nth(1).map(str::to_string)
 }
 

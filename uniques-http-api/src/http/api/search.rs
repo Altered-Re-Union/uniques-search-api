@@ -1639,9 +1639,13 @@ fn build_nonunique_bitmap(
         let mut combined = RoaringBitmap::new();
         for cn in &req.collector_numbers {
             let key = cn.trim().to_ascii_uppercase();
-            if let Some(list) = nu.collector_lookup.get(&key) {
-                for &idx in list {
-                    combined.insert(idx);
+            // Printed codes carry the faction (`ROC-AX-106-C`); the indexed ones may not.
+            let stripped = index_core::path::split_collector_faction(&key).map(|(k, _)| k);
+            for k in std::iter::once(&key).chain(stripped.as_ref()) {
+                if let Some(list) = nu.collector_lookup.get(k) {
+                    for &idx in list {
+                        combined.insert(idx);
+                    }
                 }
             }
         }
