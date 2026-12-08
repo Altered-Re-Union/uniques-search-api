@@ -1,6 +1,6 @@
 use crate::card::{CardEffect, CardJson};
 use crate::path::ParsedCardPath;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 
 /// Fixed-size compact representation of a card, matching the 32-byte record layout.
@@ -12,8 +12,17 @@ pub struct CompactCardFields {
     pub mountain_power: u8,         // 0..=15
     pub ocean_power: u8,            // 0..=15
     pub forest_power: u8,           // 0..=15
-    pub main_effect: [[u16; 3]; 3], // [group][T,C,O], 0..=4095
-    pub echo_effect: [u16; 3],      // [T,C,O], 0..=4095
+    pub main_effect: [[u16; 3]; 3], // [group][T,C,O], 0..=65535 (u16)
+    pub echo_effect: [u16; 3],      // [T,C,O], 0..=65535 (u16)
+}
+
+fn id_gd_to_u16(id_gd: u32, slot: &str) -> Result<u16> {
+    u16::try_from(id_gd).map_err(|_| {
+        anyhow!(
+            "idGd {id_gd} in {slot} exceeds compact card record u16 maximum ({})",
+            u16::MAX
+        )
+    })
 }
 
 pub const RECORD_SIZE: usize = 32;
@@ -45,7 +54,10 @@ pub fn faction_reference_from_code(code: u8) -> Option<&'static str> {
 }
 
 /// Extract compact fields from an already-parsed card.
-pub fn compact_fields_from_card(card: &CardJson) -> CompactCardFields {
+///
+/// Returns an error if any effect fragment `idGd` exceeds `u16::MAX` (65535), preventing silent
+/// truncation in the 32-byte compact record format.
+pub fn compact_fields_from_card(card: &CardJson) -> Result<CompactCardFields> {
     // Faction: mainFaction.reference only (not path faction).
     let faction_code = card
         .main_faction
@@ -110,7 +122,7 @@ pub fn compact_fields_from_card(card: &CardJson) -> CompactCardFields {
                 for (group_idx, display) in element.card_effect_displays.iter().take(3).enumerate()
                 {
                     if let Some(effect) = &display.card_effect {
-                        set_group_from_effect(&mut main_effect[group_idx], effect);
+                        set_group_from_effect(&mut main_effect[group_idx], effect)?;
                     }
                 }
             }
@@ -122,7 +134,7 @@ pub fn compact_fields_from_card(card: &CardJson) -> CompactCardFields {
                 for display in &element.card_effect_displays {
                     if let Some(effect) = &display.card_effect {
                         for node in &effect.card_effect_elements {
-                            let id = node.id_gd as u16;
+                            let id = id_gd_to_u16(node.id_gd, "ECHO_EFFECT")?;
                             let kind = node.element_type.as_deref().unwrap_or_default();
                             match kind {
                                 "TRIGGER" if trigger == 0 => trigger = id,
@@ -140,7 +152,7 @@ pub fn compact_fields_from_card(card: &CardJson) -> CompactCardFields {
         }
     }
 
-    CompactCardFields {
+    Ok(CompactCardFields {
         faction_code,
         main_cost,
         recall_cost,
@@ -149,23 +161,23 @@ pub fn compact_fields_from_card(card: &CardJson) -> CompactCardFields {
         forest_power,
         main_effect,
         echo_effect,
-    }
+    })
 }
 
 /// Read, parse, and extract compact fields (convenience for callers that only need compact data).
 pub fn extract_compact_fields(path: &Path, parsed_path: &ParsedCardPath) -> Result<CompactCardFields> {
     let _ = parsed_path;
     let card = crate::card::load_card(path, None)?;
-    Ok(compact_fields_from_card(&card))
+    compact_fields_from_card(&card)
 }
 
-fn set_group_from_effect(slot: &mut [u16; 3], effect: &CardEffect) {
+fn set_group_from_effect(slot: &mut [u16; 3], effect: &CardEffect) -> Result<()> {
     let mut trigger: u16 = 0;
     let mut condition: u16 = 0;
     let mut output: u16 = 0;
 
     for node in &effect.card_effect_elements {
-        let id = node.id_gd as u16;
+        let id = id_gd_to_u16(node.id_gd, "MAIN_EFFECT")?;
         let kind = node.element_type.as_deref().unwrap_or_default();
         match kind {
             "TRIGGER" if trigger == 0 => trigger = id,
@@ -178,6 +190,7 @@ fn set_group_from_effect(slot: &mut [u16; 3], effect: &CardEffect) {
     slot[0] = trigger;
     slot[1] = condition;
     slot[2] = output;
+    Ok(())
 }
 
 // --- Binary encoding / writing ---
@@ -204,26 +217,31 @@ pub fn decode_record(buf: &[u8; RECORD_SIZE]) -> CompactCardFields {
     }
 }
 
-pub fn remap_id_gd_fields(fields: &mut CompactCardFields, remap: &std::collections::BTreeMap<u32, u32>) {
+pub fn remap_id_gd_fields(
+    fields: &mut CompactCardFields,
+    remap: &std::collections::BTreeMap<u32, u32>,
+) -> Result<()> {
     if remap.is_empty() {
-        return;
+        return Ok(());
     }
-    let remap_one = |id: u16| -> u16 {
+    let remap_one = |id: u16, slot: &str| -> Result<u16> {
         if id == 0 {
-            return 0;
+            return Ok(0);
         }
         let u = id as u32;
-        remap.get(&u).copied().unwrap_or(u) as u16
+        let target = remap.get(&u).copied().unwrap_or(u);
+        id_gd_to_u16(target, slot)
     };
 
     for group in &mut fields.main_effect {
         for slot in group.iter_mut() {
-            *slot = remap_one(*slot);
+            *slot = remap_one(*slot, "MAIN_EFFECT remap")?;
         }
     }
     for slot in &mut fields.echo_effect {
-        *slot = remap_one(*slot);
+        *slot = remap_one(*slot, "ECHO_EFFECT remap")?;
     }
+    Ok(())
 }
 
 pub fn encode_record(fields: &CompactCardFields) -> [u8; RECORD_SIZE] {
@@ -332,5 +350,72 @@ impl<'a> CompactCardView<'a> {
 
     pub fn as_bytes(&self) -> &'a [u8; RECORD_SIZE] {
         self.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card::{CardEffect, CardEffectDisplay, CardEffectElement, CardElement, CardElementType};
+
+    fn card_with_effect(slot: &str, id_gd: u32) -> CardJson {
+        CardJson {
+            name: None,
+            translations: None,
+            illustrator: None,
+            card_sub_types: vec![],
+            card_set: None,
+            main_faction: None,
+            card_elements: vec![CardElement {
+                card_element_type: Some(CardElementType {
+                    reference: Some(slot.to_string()),
+                }),
+                value: None,
+                card_effect_displays: vec![CardEffectDisplay {
+                    card_effect: Some(CardEffect {
+                        card_effect_elements: vec![CardEffectElement {
+                            id_gd,
+                            element_type: Some("OUTPUT".to_string()),
+                            text: None,
+                            translations: None,
+                        }],
+                    }),
+                }],
+            }],
+            is_banned: false,
+            is_errated: false,
+            is_suspended: false,
+            card_family_id: None,
+            collector_number_formatted: None,
+        }
+    }
+
+    #[test]
+    fn compact_fields_rejects_id_gd_above_u16_max() {
+        let ok_card = card_with_effect("MAIN_EFFECT", u16::MAX as u32);
+        let fields = compact_fields_from_card(&ok_card).expect("u16::MAX fits");
+        assert_eq!(fields.main_effect[0][2], u16::MAX);
+
+        let err_main = compact_fields_from_card(&card_with_effect("MAIN_EFFECT", 65_536));
+        assert!(err_main.is_err(), "idGd > u16::MAX in MAIN_EFFECT must fail");
+
+        let err_echo = compact_fields_from_card(&card_with_effect("ECHO_EFFECT", 100_000));
+        assert!(err_echo.is_err(), "idGd > u16::MAX in ECHO_EFFECT must fail");
+    }
+
+    #[test]
+    fn remap_id_gd_fields_rejects_target_above_u16_max() {
+        let mut fields = CompactCardFields {
+            faction_code: 1,
+            main_cost: 2,
+            recall_cost: 2,
+            mountain_power: 1,
+            ocean_power: 1,
+            forest_power: 1,
+            main_effect: [[0, 0, 42], [0; 3], [0; 3]],
+            echo_effect: [0; 3],
+        };
+        let remap = std::collections::BTreeMap::from([(42u32, 70_000u32)]);
+        assert!(remap_id_gd_fields(&mut fields, &remap).is_err());
     }
 }

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use tar::Archive;
@@ -10,7 +11,7 @@ use super::storage::IndexStorage;
 
 pub struct TarZstIndexStorage {
     source_label: PathBuf,
-    entries: HashMap<String, Vec<u8>>,
+    entries: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl TarZstIndexStorage {
@@ -159,7 +160,7 @@ impl TarZstIndexStorage {
 
         Ok(Self {
             source_label,
-            entries,
+            entries: Mutex::new(entries),
         })
     }
 }
@@ -171,6 +172,8 @@ impl IndexStorage for TarZstIndexStorage {
 
     fn read_bytes(&self, relative_path: &str) -> Result<Vec<u8>> {
         self.entries
+            .lock()
+            .expect("archive entries mutex poisoned")
             .get(relative_path)
             .cloned()
             .with_context(|| {
@@ -181,8 +184,24 @@ impl IndexStorage for TarZstIndexStorage {
             })
     }
 
+    fn take_bytes(&self, relative_path: &str) -> Result<Vec<u8>> {
+        self.entries
+            .lock()
+            .expect("archive entries mutex poisoned")
+            .remove(relative_path)
+            .with_context(|| {
+                format!(
+                    "missing {relative_path} in archive {}",
+                    self.source_label.display()
+                )
+            })
+    }
+
     fn has_file(&self, relative_path: &str) -> bool {
-        self.entries.contains_key(relative_path)
+        self.entries
+            .lock()
+            .expect("archive entries mutex poisoned")
+            .contains_key(relative_path)
     }
 }
 

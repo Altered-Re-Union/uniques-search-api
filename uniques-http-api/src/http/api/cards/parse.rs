@@ -619,7 +619,7 @@ pub(crate) fn parse_sets(params: &QueryMultiMap) -> ApiResult<Vec<String>> {
             for part in v.split(',') {
                 let s = part.trim();
                 if !s.is_empty() {
-                    codes.push(s.to_string());
+                    codes.push(s.to_ascii_uppercase());
                 }
             }
         }
@@ -629,13 +629,13 @@ pub(crate) fn parse_sets(params: &QueryMultiMap) -> ApiResult<Vec<String>> {
             for part in v.split(',') {
                 let s = part.trim();
                 if !s.is_empty() {
-                    codes.push(s.to_string());
+                    codes.push(s.to_ascii_uppercase());
                 }
             }
         }
     }
 
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for code in codes {
         if !out.contains(&code) {
             out.push(code);
@@ -911,6 +911,11 @@ mod tests {
         params2.insert("set".to_string(), vec!["CORE,COREKS".to_string()]);
         let req2 = parse_request(state.index().as_ref(), state.formats().as_ref(), false, &state.snapshot().collections, &params2).unwrap();
         assert_eq!(req2.sets.len(), 2);
+
+        let mut params3: QueryMultiMap = HashMap::new();
+        params3.insert("set".to_string(), vec!["core,CORE".to_string()]);
+        let req3 = parse_request(state.index().as_ref(), state.formats().as_ref(), false, &state.snapshot().collections, &params3).unwrap();
+        assert_eq!(req3.sets, vec![SET_CORE.to_string()]);
     }
 
     #[test]
@@ -1249,6 +1254,7 @@ mod tests {
                 bitmap: RoaringBitmap::new(),
                 nonunique_bitmap: RoaringBitmap::new(),
                 allow_all_nonuniques: false,
+                nonunique_excluded: RoaringBitmap::new(),
             },
         );
         let mut params: QueryMultiMap = HashMap::new();

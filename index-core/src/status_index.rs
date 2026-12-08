@@ -1,5 +1,6 @@
 use crate::card::CardJson;
-use anyhow::{Context, Result};
+use crate::roar_io::write_roar_if_nonempty;
+use anyhow::Result;
 use roaring::RoaringBitmap;
 use std::fs;
 use std::path::Path;
@@ -47,7 +48,8 @@ pub struct StatusFlags {
 }
 
 impl StatusFlags {
-    /// Writes non-empty bitmaps under `status/{banned,errated,suspended}.roar`.
+    /// Writes non-empty bitmaps under `status/{banned,errated,suspended}.roar`, removing any
+    /// stale file whose flag became empty on an in-place rebuild.
     pub fn write_dir(&self, status_root: &Path) -> Result<()> {
         fs::create_dir_all(status_root)?;
         for (name, bitmap) in [
@@ -55,15 +57,8 @@ impl StatusFlags {
             ("errated", &self.errated),
             ("suspended", &self.suspended),
         ] {
-            if bitmap.is_empty() {
-                continue;
-            }
             let path = status_root.join(format!("{name}.roar"));
-            let mut bytes = Vec::new();
-            bitmap
-                .serialize_into(&mut bytes)
-                .with_context(|| format!("serialize status flag {name}"))?;
-            fs::write(&path, bytes)?;
+            write_roar_if_nonempty(&path, bitmap)?;
         }
         Ok(())
     }

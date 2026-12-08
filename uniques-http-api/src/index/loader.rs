@@ -201,12 +201,18 @@ impl NameSearchIndex {
     }
 }
 
-/// Lowercase and strip combining marks so `elementaire` matches `Élémentaire`.
+/// Lowercase, strip combining marks, and fold non-NFD ligatures/eszett so `elementaire` matches
+/// `Élémentaire` and `giesserei` matches `Gießerei`.
 pub fn normalize_name_for_search(name: &str) -> String {
-    name.nfd()
+    let mut out = String::with_capacity(name.len());
+    for c in name
+        .nfd()
+        .flat_map(char::to_lowercase)
         .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
-        .collect::<String>()
-        .to_lowercase()
+    {
+        crate::index::text_search::push_folded_char(&mut out, c);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -261,9 +267,11 @@ impl FamilyLookupIndex {
     }
 }
 
-/// Precomputed contiguous `card_index` half-open range `[start, end)` for one catalog family.
+/// Precomputed contiguous `card_index` half-open range `[start, end)` for one catalog family,
+/// carrying its `catalog.families` index so sorted merges avoid per-print O(F) family scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FamilySpanRange {
+    pub family_index: usize,
     pub start: u32,
     pub end: u32,
 }
@@ -313,12 +321,13 @@ pub(crate) fn faction_sort_rank(faction: &str) -> (usize, &str) {
     (rank, faction)
 }
 
-fn numeric_family_key(family_number: &str) -> (u32, &str) {
-    (family_number.parse::<u32>().unwrap_or(u32::MAX), family_number)
+fn numeric_family_num(family_number: &str) -> u32 {
+    family_number.parse::<u32>().unwrap_or(u32::MAX)
 }
 
-fn family_range(family: &index_core::catalog::FamilyEntry) -> FamilySpanRange {
+fn family_range(family_index: usize, family: &index_core::catalog::FamilyEntry) -> FamilySpanRange {
     FamilySpanRange {
+        family_index,
         start: family.start_bit,
         end: family.start_bit.saturating_add(family.max_unique_id),
     }
@@ -342,18 +351,23 @@ pub fn build_family_sort_index(catalog: &Catalog) -> FamilySortIndex {
         let ka = (
             set_release_rank(family_set_code(catalog, fa)),
             faction_sort_rank(&fa.faction),
-            numeric_family_key(col_a),
+            numeric_family_num(col_a),
+            fa.first_reference.as_str(),
             fa.start_bit,
         );
         let kb = (
             set_release_rank(family_set_code(catalog, fb)),
             faction_sort_rank(&fb.faction),
-            numeric_family_key(col_b),
+            numeric_family_num(col_b),
+            fb.first_reference.as_str(),
             fb.start_bit,
         );
         ka.cmp(&kb)
     });
-    let set_date_asc = indices.iter().map(|&i| family_range(&catalog.families[i])).collect();
+    let set_date_asc = indices
+        .iter()
+        .map(|&i| family_range(i, &catalog.families[i]))
+        .collect();
 
     indices.sort_by(|&a, &b| {
         let fa = &catalog.families[a];
@@ -369,18 +383,23 @@ pub fn build_family_sort_index(catalog: &Catalog) -> FamilySortIndex {
         let ka = (
             Reverse(set_release_rank(family_set_code(catalog, fa))),
             faction_sort_rank(&fa.faction),
-            numeric_family_key(col_a),
+            numeric_family_num(col_a),
+            fa.first_reference.as_str(),
             fa.start_bit,
         );
         let kb = (
             Reverse(set_release_rank(family_set_code(catalog, fb))),
             faction_sort_rank(&fb.faction),
-            numeric_family_key(col_b),
+            numeric_family_num(col_b),
+            fb.first_reference.as_str(),
             fb.start_bit,
         );
         ka.cmp(&kb)
     });
-    let set_date_desc = indices.iter().map(|&i| family_range(&catalog.families[i])).collect();
+    let set_date_desc = indices
+        .iter()
+        .map(|&i| family_range(i, &catalog.families[i]))
+        .collect();
 
     indices.sort_by(|&a, &b| {
         let fa = &catalog.families[a];
@@ -389,44 +408,48 @@ pub fn build_family_sort_index(catalog: &Catalog) -> FamilySortIndex {
         let set_b = family_set_code(catalog, fb);
         let code_a = fa.set.code.as_deref().unwrap_or(set_a);
         let code_b = fb.set.code.as_deref().unwrap_or(set_b);
-        let col_a = fa.collector_family_number.as_deref().unwrap_or(&fa.family_number);
-        let col_b = fb.collector_family_number.as_deref().unwrap_or(&fb.family_number);
+        let col_a = fa
+            .collector_family_number
+            .as_deref()
+            .unwrap_or(&fa.family_number);
+        let col_b = fb
+            .collector_family_number
+            .as_deref()
+            .unwrap_or(&fb.family_number);
         let ka = (
             code_a,
-            faction_sort_rank(&fa.faction),
-            numeric_family_key(col_a),
+            numeric_family_num(col_a),
             set_release_rank(set_a),
+            fa.first_reference.as_str(),
             fa.start_bit,
         );
         let kb = (
             code_b,
-            faction_sort_rank(&fb.faction),
-            numeric_family_key(col_b),
+            numeric_family_num(col_b),
             set_release_rank(set_b),
+            fb.first_reference.as_str(),
             fb.start_bit,
         );
         ka.cmp(&kb)
     });
-    let collector_asc = indices.iter().map(|&i| family_range(&catalog.families[i])).collect();
+    let collector_asc = indices
+        .iter()
+        .map(|&i| family_range(i, &catalog.families[i]))
+        .collect();
 
+    // Sort by full `first_reference` string so the unique stream matches both
+    // `NonUniqueSortIndex.reference_asc` and `compare_nu_vs_family` (including ASCII ordering
+    // between `ALT_COREKS_...` and `ALT_CORE_...`).
     indices.sort_by(|&a, &b| {
         let fa = &catalog.families[a];
         let fb = &catalog.families[b];
-        let ka = (
-            family_set_code(catalog, fa),
-            fa.faction.as_str(),
-            fa.family_number.as_str(),
-            fa.start_bit,
-        );
-        let kb = (
-            family_set_code(catalog, fb),
-            fb.faction.as_str(),
-            fb.family_number.as_str(),
-            fb.start_bit,
-        );
-        ka.cmp(&kb)
+        (fa.first_reference.as_str(), fa.start_bit)
+            .cmp(&(fb.first_reference.as_str(), fb.start_bit))
     });
-    let reference_asc = indices.iter().map(|&i| family_range(&catalog.families[i])).collect();
+    let reference_asc = indices
+        .iter()
+        .map(|&i| family_range(i, &catalog.families[i]))
+        .collect();
 
     let mut locales = BTreeSet::new();
     locales.insert("en_US".to_string());
@@ -471,7 +494,10 @@ pub fn build_family_sort_index(catalog: &Catalog) -> FamilySortIndex {
         });
         name_asc_by_locale.insert(
             locale.clone(),
-            loc_indices.iter().map(|&i| family_range(&catalog.families[i])).collect(),
+            loc_indices
+                .iter()
+                .map(|&i| family_range(i, &catalog.families[i]))
+                .collect(),
         );
         normalized_names_by_locale.insert(locale, normalized);
     }
@@ -749,6 +775,13 @@ impl IndexStorage for AnyIndexStorage {
         }
     }
 
+    fn take_bytes(&self, relative_path: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Disk(storage) => storage.take_bytes(relative_path),
+            Self::Archive(storage) => storage.take_bytes(relative_path),
+        }
+    }
+
     fn has_file(&self, relative_path: &str) -> bool {
         match self {
             Self::Disk(storage) => storage.has_file(relative_path),
@@ -893,7 +926,7 @@ pub fn load_uniques_index_from(storage: &impl IndexStorage) -> Result<UniquesInd
     let factions_summary: FactionsSummary = read_json(storage, "factions_summary.json")?;
 
     let cards = storage
-        .read_bytes("cards.bin")
+        .take_bytes("cards.bin")
         .with_context(|| format!("read cards.bin from {}", index_dir.display()))?;
     let expected_len = UniquesIndex::expected_cards_len(catalog.total_bit_span);
     if cards.len() as u64 != expected_len {

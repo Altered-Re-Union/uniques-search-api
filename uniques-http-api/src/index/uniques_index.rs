@@ -365,7 +365,8 @@ impl UniquesIndex {
         if scope.is_some_and(RoaringBitmap::is_empty) {
             return RoaringBitmap::new();
         }
-        let mut out = index_core::build_bitmap_from_ref_strs_lenient(&self.catalog, &[query]);
+        let norm_ref = query.trim().to_ascii_uppercase();
+        let mut out = index_core::build_bitmap_from_ref_strs_lenient(&self.catalog, &[norm_ref.as_str()]);
         for card_index in self.resolve_card_indices_by_collector_number(query) {
             out.insert(card_index);
         }
@@ -579,7 +580,8 @@ impl UniquesIndex {
     }
 
     pub fn resolve_card_index(&self, reference: &str) -> Result<u32, CardResolveError> {
-        let parsed = parse_card_reference(reference).map_err(|e| CardResolveError::BadRequest {
+        let norm = reference.trim().to_ascii_uppercase();
+        let parsed = parse_card_reference(&norm).map_err(|e| CardResolveError::BadRequest {
             message: e.to_string(),
         })?;
         self.family_lookup_index
@@ -756,13 +758,6 @@ pub(crate) fn build_effect_text_search_keys(
             if raw.is_empty() || index_core::effect_text::is_empty_sentinel(raw) {
                 continue;
             }
-            let raw_key = crate::index::text_search::search_key(raw);
-            if !raw_key.is_empty() {
-                let list = per_loc.entry(locale.clone()).or_default();
-                if !list.contains(&raw_key) {
-                    list.push(raw_key.clone());
-                }
-            }
             if let Some(kw_map) = keywords_i18n {
                 let expanded = index_core::effect_text::expand_keyword_tokens(raw, locale, kw_map);
                 let exp_key = crate::index::text_search::search_key(&expanded);
@@ -810,11 +805,18 @@ pub(crate) fn build_effect_text_search_keys(
                         }
                     }
                 }
-            } else if !raw_key.is_empty() {
-                expanded_map
-                    .entry(locale.clone())
-                    .or_default()
-                    .insert(entry.id_gd, raw_key);
+            } else {
+                let raw_key = crate::index::text_search::search_key(raw);
+                if !raw_key.is_empty() {
+                    expanded_map
+                        .entry(locale.clone())
+                        .or_default()
+                        .insert(entry.id_gd, raw_key.clone());
+                    let list = per_loc.entry(locale.clone()).or_default();
+                    if !list.contains(&raw_key) {
+                        list.push(raw_key);
+                    }
+                }
             }
         }
         for (locale, keys) in per_loc {
@@ -959,5 +961,42 @@ mod tests {
         let fr = expanded.get("fr_FR").and_then(|m| m.get(&10)).unwrap();
         assert!(fr.contains("fugace"), "fr={fr}");
         assert!(fr.contains("coriace 1"), "fr={fr}");
+    }
+
+    #[test]
+    fn expanded_keywords_do_not_index_raw_low_suffix_or_cross_locale_codes() {
+        let mut entry = idgd_entry(20, "OUTPUT", "You may [RESUPPLY_LOW].");
+        entry.translations.insert(
+            "fr_FR".to_string(),
+            LocaleText {
+                locale: "fr_FR".to_string(),
+                text: "Vous pouvez [RESUPPLY_LOW].".to_string(),
+            },
+        );
+        let catalog = IdGdCatalog {
+            set: "TEST".to_string(),
+            entries: vec![entry],
+        };
+        let kw_map = BTreeMap::from([(
+            "RESUPPLY_LOW".to_string(),
+            BTreeMap::from([
+                ("en_US".to_string(), "Resupply".to_string()),
+                ("fr_FR".to_string(), "Ravitaillez".to_string()),
+            ]),
+        )]);
+        let (by_loc, _) = build_effect_text_search_keys(&catalog, Some(&kw_map));
+        let en_keys = &by_loc.get("en_US").unwrap()[0].1;
+        let fr_keys = &by_loc.get("fr_FR").unwrap()[0].1;
+
+        assert!(en_keys.iter().any(|k| k.contains("resupply")));
+        assert!(
+            en_keys.iter().all(|k| !k.contains("low")),
+            "raw _LOW token suffix must not pollute EN search keys: {en_keys:?}"
+        );
+        assert!(fr_keys.iter().any(|k| k.contains("ravitaillez")));
+        assert!(
+            fr_keys.iter().all(|k| !k.contains("resupply") && !k.contains("low")),
+            "raw EN keyword code must not pollute FR search keys: {fr_keys:?}"
+        );
     }
 }

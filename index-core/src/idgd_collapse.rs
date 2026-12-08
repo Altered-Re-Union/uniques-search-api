@@ -151,11 +151,11 @@ pub fn apply_build_collapse(
     per_line_bitmaps: &mut PerLineBitmapStore,
     idgd_catalog_builder: &mut IdGdCatalogBuilder,
     compact_cards: &mut [(u32, CompactCardFields)],
-) {
+) -> Result<()> {
     let entries = idgd_catalog_builder.collapse_entries();
     let remap = build_collapse_remap(entries);
     if remap.is_empty() {
-        return;
+        return Ok(());
     }
 
     bitmaps.remap_ids(&remap);
@@ -163,8 +163,9 @@ pub fn apply_build_collapse(
     idgd_catalog_builder.apply_collapse_remap(&remap);
 
     for (_, fields) in compact_cards.iter_mut() {
-        remap_id_gd_fields(fields, &remap);
+        remap_id_gd_fields(fields, &remap)?;
     }
+    Ok(())
 }
 
 pub fn remap_cards_bin_file(path: &Path, remap: &BTreeMap<u32, u32>) -> Result<()> {
@@ -207,7 +208,7 @@ pub fn remap_cards_bin_file(path: &Path, remap: &BTreeMap<u32, u32>) -> Result<(
             arr.copy_from_slice(rec);
             let mut fields = crate::compact::decode_record(&arr);
             let before = fields;
-            remap_id_gd_fields(&mut fields, remap);
+            remap_id_gd_fields(&mut fields, remap)?;
             if fields != before {
                 rec.copy_from_slice(&crate::compact::encode_record(&fields));
                 modified = true;

@@ -284,3 +284,27 @@ async fn effect_mode_or_does_not_restrict_sibling_main_slot_while_keeping_suppor
     assert_eq!(status, 200);
     assert_eq!(ids(&body), vec![7]);
 }
+
+#[tokio::test]
+async fn post_effects_filtered_matches_get_effects_filtered() {
+    let server = test_server();
+    let query = "effect%5B0%5D%5Bt%5D=1&editing=output:0";
+    let (get_status, get_body) = call(server.clone(), query).await;
+    assert_eq!(get_status, 200);
+
+    let post_resp = app(server)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/effects/filtered")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(query))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let bytes = post_resp.into_body().collect().await.unwrap().to_bytes();
+    let post_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(post_body, get_body);
+}

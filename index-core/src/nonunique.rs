@@ -35,8 +35,8 @@ const IDGD_TRIGGER_ABSENT: u32 = 23;
 const IDGD_CONDITION_ABSENT: u32 = 191;
 
 pub use crate::effect_text::{
-    canonical_keyword, expand_keyword_tokens, is_empty_sentinel, is_pure_reminder_text,
-    strip_trailing_reminder, EffectElementType,
+    canonical_keyword, expand_keyword_tokens, expand_keyword_tokens_bracketed, is_empty_sentinel,
+    is_pure_reminder_text, starts_with_support_symbol, strip_trailing_reminder, EffectElementType,
 };
 use crate::roar_io::write_roar_if_nonempty;
 
@@ -365,7 +365,7 @@ impl NonUniqueIndexBuilder {
             }
         }
 
-        if record.main_effect.is_empty() && record.echo_effect.is_empty() {
+        if !record.has_non_reminder_effect {
             self.has_no_effect.insert(print_index);
         }
 
@@ -855,6 +855,9 @@ pub struct NonUniquePrintRecord {
     pub effect_text: BTreeMap<String, String>,
     /// Structured positive-`idGd` ability lines (main + echo) for unified effect filtering & `CardV2.abilities`.
     pub abilities: Vec<NonUniqueAbilityLine>,
+    /// True when the print has at least one non-reminder effect row (vanilla Tokens whose only
+    /// text is a parenthetical rules reminder have `has_non_reminder_effect == false`).
+    pub has_non_reminder_effect: bool,
 }
 
 /// Serializable per-print metadata stored at `nonunique/prints.json`, parallel to
@@ -1091,6 +1094,7 @@ fn load_nonunique_prints_with_refs(
                 echo_effect: effects.echo_effect,
                 effect_text: effects.combined_text,
                 abilities: effects.abilities,
+                has_non_reminder_effect: effects.has_non_reminder_effect,
                 set_name,
                 set_code,
                 set_reference: row.set_reference.clone(),
@@ -1141,6 +1145,7 @@ struct BuiltPrintEffects {
     combined_text: BTreeMap<String, String>,
     keywords: Vec<String>,
     abilities: Vec<NonUniqueAbilityLine>,
+    has_non_reminder_effect: bool,
 }
 
 fn fragment_text_for_locale<'a>(frag: &'a EffectFragmentTextRow, locale: &str) -> &'a str {
@@ -1168,6 +1173,7 @@ fn build_print_effects(
     let mut kw_set: BTreeSet<String> = BTreeSet::new();
     let mut abilities: Vec<NonUniqueAbilityLine> = Vec::new();
     let mut main_line_idx: u8 = 0;
+    let mut has_non_reminder_effect = false;
 
     for row in rows {
         let trigger_slot = row
@@ -1182,12 +1188,11 @@ fn build_print_effects(
             .collect();
 
         // Check whether this row is an echo (support) ability: either explicit Trigger.Slot
-        // == ECHO_EFFECT, or an Effect starting with `{D}` / `#{D}`.
+        // == ECHO_EFFECT, or a fragment starting with a Rules 5.0 support symbol (`{D}`/`{I}`).
         let is_support_by_text = ids.iter().any(|id| {
-            texts.get(id).is_some_and(|f| {
-                let s = f.text_en_us.trim_start();
-                s.starts_with("{D}") || s.starts_with("#{D}")
-            })
+            texts
+                .get(id)
+                .is_some_and(|f| starts_with_support_symbol(&f.text_en_us))
         });
         let is_echo =
             trigger_slot == Some("ECHO_EFFECT") || (trigger_slot.is_none() && is_support_by_text);
@@ -1249,11 +1254,18 @@ fn build_print_effects(
                 if locale == "en_US" {
                     crate::effect_text::extract_canonical_keywords(raw_t, &mut kw_set);
                 }
-                let rendered = expand_keyword_tokens(raw_t, locale, keywords_map);
-                combined_parts.entry(locale).or_default().push(rendered.clone());
-                row_parts.push(rendered);
+                let search_rendered = expand_keyword_tokens(raw_t, locale, keywords_map);
+                combined_parts
+                    .entry(locale)
+                    .or_default()
+                    .push(search_rendered);
+                let display_rendered = expand_keyword_tokens_bracketed(raw_t, locale, keywords_map);
+                row_parts.push(display_rendered);
             }
             if !row_parts.is_empty() {
+                if !is_pure_reminder {
+                    has_non_reminder_effect = true;
+                }
                 let joined = row_parts.join(" ");
                 if is_echo {
                     echo_lines.entry(locale).or_default().push(joined);
@@ -1279,6 +1291,7 @@ fn build_print_effects(
             .collect(),
         keywords: kw_set.into_iter().collect(),
         abilities,
+        has_non_reminder_effect,
     }
 }
 
@@ -1644,7 +1657,7 @@ mod tests {
         assert_eq!(prints[0].main_cost, None);
         assert_eq!(prints[0].permanent, Some(2));
         assert_eq!(prints[1].forest_power, Some(0));
-        assert_eq!(prints[1].main_effect.get("en_US").map(String::as_str), Some("Fleeting."));
+        assert_eq!(prints[1].main_effect.get("en_US").map(String::as_str), Some("[Fleeting]."));
         assert_eq!(prints[1].echo_effect.get("fr_FR").map(String::as_str), Some("{D} Texte soutien."));
         assert_eq!(prints[1].keywords, vec!["ECHO".to_string(), "FLEETING".to_string()]);
         assert_eq!(prints[2].faction, "NE");
@@ -1797,5 +1810,95 @@ mod tests {
             strip_trailing_reminder("Send target Character to Reserve, then exhaust it ({T})."),
             "Send target Character to Reserve, then exhaust it ({T})."
         );
+    }
+
+    #[test]
+    fn reminder_only_token_has_no_effect_and_passive_i_support_is_classified_as_echo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cardsdata");
+        let csv_root = root.join("data").join("csv");
+        let set_dir = csv_root.join("NonUnique").join("CORE");
+        fs::create_dir_all(&set_dir).unwrap();
+        fs::write(
+            csv_root.join("Sets.csv"),
+            "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCORE,Core,Coeur,,,\n",
+        )
+        .unwrap();
+        fs::write(csv_root.join("Artists.csv"), "Id,NickName\n1,Artist\n").unwrap();
+        fs::write(
+            csv_root.join("CardTypes.csv"),
+            "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n\
+TOKEN,Token,Jeton,,,\n\
+CHARACTER,Character,Personnage,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("CardFamilies.csv"),
+            "Id,Reference,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n\
+1,F1,TOKEN,Ordis Recruit,Recrue Ordis,,,\n\
+2,F2,CHARACTER,Support Mage,Mage Soutien,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("CardFamilySubTypes.csv"),
+            "CardFamilyId,CardSubTypeReference\n",
+        )
+        .unwrap();
+        fs::write(csv_root.join("CardSubTypes.csv"), "Reference,Name_en_US\n").unwrap();
+        fs::write(
+            csv_root.join("Keywords.csv"),
+            "Reference,DisplayWeb_en_US,DisplayWeb_fr_FR,DisplayWeb_es_ES,DisplayWeb_de_DE,DisplayWeb_it_IT\n\
+FLEETING,Fleeting,Fugace,,,\n",
+        )
+        .unwrap();
+        fs::write(csv_root.join("Factions.csv"), "Reference,Name_en_US\nOR,Ordis\nLY,Lyra\n")
+            .unwrap();
+        // Fragment 500 = pure reminder on Token; fragment 600 = {I} passive support with empty Slot;
+        // fragment 601 = output with [FLEETING].
+        fs::write(
+            csv_root.join("EffectFragments.csv"),
+            "IdGd,Type,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n\
+23,TRIGGER,,,[],[],[],[],[]\n\
+191,CONDITION,,,[],[],[],[],[]\n\
+500,OUTPUT,,,\"(If I leave the Expedition zone, remove me from the game.)\",\"(Si je quitte la zone d'Expédition, retirez-moi de la partie.)\",,,\n\
+600,TRIGGER,,,{I} When you play a Spell —,{I} Lorsque vous jouez un Sort —,,,\n\
+601,OUTPUT,,,I gain [FLEETING].,Je gagne [FLEETING].,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            set_dir.join("NonUniquePrints.csv"),
+            "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n\
+1,ALT_CORE_B_OR_31_C,1,CORE,OR,C,B,0,1,BTG-186-T-EN,0,0,1,1,1,,,0,0,0\n\
+2,ALT_CORE_B_LY_49_C,2,CORE,LY,C,B,0,1,BTG-049-C-EN,2,2,2,2,2,,,0,0,0\n",
+        )
+        .unwrap();
+        fs::write(
+            set_dir.join("PrintEffectFragments.csv"),
+            "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n\
+1,500,1,23,191\n\
+2,601,1,600,191\n",
+        )
+        .unwrap();
+
+        let out_dir = tmp.path().join("out");
+        build_nonunique_index(&root, &["CORE".to_string()], &out_dir).unwrap();
+        let nu_dir = out_dir.join("CORE").join("nonunique");
+
+        let has_no_eff = crate::roar_io::read_roar(&nu_dir.join("has_no_effect.roar")).unwrap();
+        assert!(
+            has_no_eff.contains(0),
+            "vanilla Token with reminder-only text must be in has_no_effect"
+        );
+        assert!(!has_no_eff.contains(1));
+
+        let prints: Vec<NonUniquePrintMeta> =
+            serde_json::from_str(&fs::read_to_string(nu_dir.join("prints.json")).unwrap()).unwrap();
+        assert!(prints[1].main_effect.is_empty());
+        assert_eq!(
+            prints[1].echo_effect.get("fr_FR").map(String::as_str),
+            Some("{I} Lorsque vous jouez un Sort — Je gagne [Fugace].")
+        );
+        assert!(prints[1].keywords.contains(&"ECHO".to_string()));
+        assert!(prints[1].keywords.contains(&"FLEETING".to_string()));
     }
 }

@@ -9,12 +9,17 @@ pub trait IndexStorage {
     fn source_path(&self) -> &Path;
 
     fn read_bytes(&self, relative_path: &str) -> Result<Vec<u8>>;
+    /// Consume bytes for `relative_path` without cloning when backed by an in-memory archive
+    /// (falls back to [`Self::read_bytes`] on disk/immutable storages).
+    fn take_bytes(&self, relative_path: &str) -> Result<Vec<u8>> {
+        self.read_bytes(relative_path)
+    }
     fn has_file(&self, relative_path: &str) -> bool;
 }
 
 pub fn read_text(storage: &impl IndexStorage, relative_path: &str) -> Result<String> {
     let bytes = storage
-        .read_bytes(relative_path)
+        .take_bytes(relative_path)
         .with_context(|| format!("read {relative_path} from {}", storage.source_path().display()))?;
     String::from_utf8(bytes).with_context(|| {
         format!(
@@ -39,7 +44,7 @@ pub fn read_json<T: for<'de> Deserialize<'de>>(
 
 pub fn read_roar(storage: &impl IndexStorage, relative_path: &str) -> Result<RoaringBitmap> {
     let bytes = storage
-        .read_bytes(relative_path)
+        .take_bytes(relative_path)
         .with_context(|| format!("read {relative_path} from {}", storage.source_path().display()))?;
     RoaringBitmap::deserialize_from(&bytes[..]).with_context(|| {
         format!(
@@ -55,7 +60,7 @@ pub fn read_roar_id_gd(
     relative_path: &str,
 ) -> Result<RoaringBitmap> {
     let bytes = storage
-        .read_bytes(relative_path)
+        .take_bytes(relative_path)
         .with_context(|| format!("read {relative_path} from {}", storage.source_path().display()))?;
     RoaringBitmap::deserialize_from(&bytes[..]).with_context(|| {
         format!(

@@ -138,14 +138,26 @@ impl NonUniqueQueryIndex {
         out
     }
 
-    /// Prints of the `alt-art` variation: product `A`, minus the `standard` exceptions.
+    /// Prints of the `alt-art` variation: product `A`, minus the `standard` exceptions and
+    /// serialized prints.
     pub fn variation_alt_art(&self) -> RoaringBitmap {
-        self.product.get("A").cloned().unwrap_or_default() - &self.standard_variation_overrides
+        let mut out =
+            self.product.get("A").cloned().unwrap_or_default() - &self.standard_variation_overrides;
+        if let Some(serialized) = &self.serialized {
+            out -= serialized;
+        }
+        out
     }
 
-    /// Prints of the `promo` variation: product `P`, minus the `standard` exceptions.
+    /// Prints of the `promo` variation: product `P`, minus the `standard` exceptions and
+    /// serialized prints (collector-booster serialized cards carry `product == "P"`).
     pub fn variation_promo(&self) -> RoaringBitmap {
-        self.product.get("P").cloned().unwrap_or_default() - &self.standard_variation_overrides
+        let mut out =
+            self.product.get("P").cloned().unwrap_or_default() - &self.standard_variation_overrides;
+        if let Some(serialized) = &self.serialized {
+            out -= serialized;
+        }
+        out
     }
 
     /// Prints matching one of `artists` (case-insensitive, trimmed): one of the searchable names
@@ -352,7 +364,7 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
     } else {
         0
     };
-    let cards = storage.read_bytes("nonunique/cards.bin")?;
+    let cards = storage.take_bytes("nonunique/cards.bin")?;
     let expected_cards_len = catalog.total_cards() as u64 * RECORD_SIZE as u64;
     if cards.len() as u64 != expected_cards_len {
         bail!(
@@ -626,6 +638,32 @@ fn compute_stat_missing(
     missing
 }
 
+fn insert_collector_key(map: &mut HashMap<String, Vec<u32>>, key: String, print_index: u32) {
+    let list = map.entry(key).or_default();
+    if !list.contains(&print_index) {
+        list.push(print_index);
+    }
+}
+
+fn index_collector_base_keys(map: &mut HashMap<String, Vec<u32>>, code: &str, print_index: u32) {
+    // Strip rarity / card-type suffix: Common, Rare, Out-of-faction Rare (-F), Exalted (-E),
+    // Unique (-U), Hero (-H), Token (-T).
+    for rar in ["-C", "-R", "-F", "-E", "-U", "-H", "-T"] {
+        if let Some(base) = code.strip_suffix(rar) {
+            insert_collector_key(map, base.to_string(), print_index);
+            // For 5-segment promo/alt codes (e.g. `ROC-A-075-H-EN` -> base `ROC-A-075`,
+            // `WCS26-S-010-T-EN` -> base `WCS26-S-010`), also index `<SET>-<NUM>` (`ROC-075`).
+            let parts: Vec<&str> = base.split('-').collect();
+            if parts.len() == 3
+                && !parts[2].is_empty()
+                && parts[2].bytes().all(|b| b.is_ascii_digit())
+            {
+                insert_collector_key(map, format!("{}-{}", parts[0], parts[2]), print_index);
+            }
+        }
+    }
+}
+
 fn build_collector_lookup(prints: &[NonUniquePrintMeta]) -> HashMap<String, Vec<u32>> {
     let mut map: HashMap<String, Vec<u32>> = HashMap::new();
     for (idx, meta) in prints.iter().enumerate() {
@@ -637,49 +675,34 @@ fn build_collector_lookup(prints: &[NonUniquePrintMeta]) -> HashMap<String, Vec<
             continue;
         }
         let i = idx as u32;
-        map.entry(norm.clone()).or_default().push(i);
+        insert_collector_key(&mut map, norm.clone(), i);
 
-        // Also index stripped locale suffix (e.g. `SDU-001-C-EN` -> `SDU-001-C`).
+        // Strip locale suffix (e.g. `TBF-045-F-EN` -> `TBF-045-F`, `ROC-A-075-H-EN` -> `ROC-A-075-H`).
         for suffix in ["-EN", "-FR", "-ES", "-DE", "-IT"] {
             if let Some(prefix) = norm.strip_suffix(suffix) {
-                let v = map.entry(prefix.to_string()).or_default();
-                if !v.contains(&i) {
-                    v.push(i);
-                }
-                // And stripped rarity (`SDU-001` from `SDU-001-C`).
-                for rar in ["-C", "-R", "-E", "-U"] {
-                    if let Some(base) = prefix.strip_suffix(rar) {
-                        let bv = map.entry(base.to_string()).or_default();
-                        if !bv.contains(&i) {
-                            bv.push(i);
-                        }
-                    }
-                }
+                insert_collector_key(&mut map, prefix.to_string(), i);
+                index_collector_base_keys(&mut map, prefix, i);
             }
         }
-        // Also stripped rarity directly (`BTG-001-C` -> `BTG-001`).
-        for rar in ["-C", "-R", "-E", "-U"] {
-            if let Some(base) = norm.strip_suffix(rar) {
-                let bv = map.entry(base.to_string()).or_default();
-                if !bv.contains(&i) {
-                    bv.push(i);
-                }
-            }
-        }
+        // Also handle locale-less collector numbers (`BTG-001-H` -> `BTG-001`).
+        index_collector_base_keys(&mut map, &norm, i);
     }
     map
 }
 
-fn collector_sort_parts(raw: Option<&str>) -> (u32, String) {
-    let Some(s) = raw else {
-        return (u32::MAX, String::new());
-    };
-    let num = s
-        .split('-')
-        .nth(1)
-        .and_then(|seg| seg.parse::<u32>().ok())
-        .unwrap_or(u32::MAX);
-    (num, s.to_string())
+/// Extract the numeric collector sequence from a formatted collector number, supporting both
+/// standard 4-segment (`BTG-011-C-EN`, `TBF-045-F-EN`) and 5-segment promo/alt codes
+/// (`ROC-A-075-H-EN`, `WCS26-S-010-T-EN`) by taking the first purely numeric dash-segment after
+/// the set code.
+pub(crate) fn parse_collector_number(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| {
+        s.split('-').skip(1).find_map(|seg| {
+            (!seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| seg.parse::<u32>().ok())
+                .flatten()
+        })
+    })
+    .unwrap_or(u32::MAX)
 }
 
 fn build_nonunique_sort_index(
@@ -702,7 +725,9 @@ fn build_nonunique_sort_index(
             .unwrap_or("")
     };
     let print_faction = |i: usize| prints.get(i).map(|p| p.faction.as_str()).unwrap_or("");
-    let print_col = |i: usize| collector_sort_parts(prints.get(i).and_then(|p| p.collector_number.as_deref()));
+    let print_col_num = |i: usize| {
+        parse_collector_number(prints.get(i).and_then(|p| p.collector_number.as_deref()))
+    };
 
     let mut indices: Vec<u32> = (0..total as u32).collect();
 
@@ -712,13 +737,13 @@ fn build_nonunique_sort_index(
         (
             set_release_rank(print_set(ia)),
             faction_sort_rank(print_faction(ia)),
-            print_col(ia),
+            print_col_num(ia),
             print_ref(ia),
         )
             .cmp(&(
                 set_release_rank(print_set(ib)),
                 faction_sort_rank(print_faction(ib)),
-                print_col(ib),
+                print_col_num(ib),
                 print_ref(ib),
             ))
     });
@@ -730,13 +755,13 @@ fn build_nonunique_sort_index(
         (
             Reverse(set_release_rank(print_set(ia))),
             faction_sort_rank(print_faction(ia)),
-            print_col(ia),
+            print_col_num(ia),
             print_ref(ia),
         )
             .cmp(&(
                 Reverse(set_release_rank(print_set(ib))),
                 faction_sort_rank(print_faction(ib)),
-                print_col(ib),
+                print_col_num(ib),
                 print_ref(ib),
             ))
     });
@@ -747,15 +772,13 @@ fn build_nonunique_sort_index(
         let ib = b as usize;
         (
             print_set_code(ia),
-            faction_sort_rank(print_faction(ia)),
-            print_col(ia),
+            print_col_num(ia),
             set_release_rank(print_set(ia)),
             print_ref(ia),
         )
             .cmp(&(
                 print_set_code(ib),
-                faction_sort_rank(print_faction(ib)),
-                print_col(ib),
+                print_col_num(ib),
                 set_release_rank(print_set(ib)),
                 print_ref(ib),
             ))

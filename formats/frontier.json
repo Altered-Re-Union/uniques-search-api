@@ -1,6 +1,25 @@
 {
   "id": "frontier",
   "version": 1,
+  "excluded_nonunique_sets": [
+    "FUGUE"
+  ],
+  "excluded_nonunique_patterns": [
+    "AX_17_R1",
+    "AX_53_C",
+    "AX_58_C",
+    "AX_58_R1",
+    "AX_81_C",
+    "AX_81_R2",
+    "BR_06_C",
+    "BR_06_R1",
+    "BR_34_C",
+    "BR_34_R1",
+    "LY_29",
+    "OR_27_R1",
+    "OR_27_R2",
+    "YZ_11_R2"
+  ],
   "included_refs": [
     "ALT_CORE_B_OR_09_U_4261",
     "ALT_BISE_B_BR_55_U_930",

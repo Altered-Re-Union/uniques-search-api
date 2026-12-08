@@ -74,7 +74,12 @@ pub(crate) fn build_bitmap(
     }
 
     if !req.refs.is_empty() {
-        let ref_slices: Vec<&str> = req.refs.iter().map(String::as_str).collect();
+        let normalized: Vec<String> = req
+            .refs
+            .iter()
+            .map(|r| r.trim().to_ascii_uppercase())
+            .collect();
+        let ref_slices: Vec<&str> = normalized.iter().map(String::as_str).collect();
         groups.push(index_core::build_bitmap_from_ref_strs_lenient(
             state.catalog(),
             &ref_slices,
@@ -228,7 +233,8 @@ fn collector_number_bitmap(state: &UniquesIndex, collector_numbers: &[String]) -
 /// `q`'s single OR'd group: name substring, exact reference, exact collector number.
 fn unified_search_bitmap(state: &UniquesIndex, q: &str) -> RoaringBitmap {
     let mut out = state.name_search_index().bitmap_for_contains(state.catalog(), q);
-    out |= index_core::build_bitmap_from_ref_strs_lenient(state.catalog(), &[q]);
+    let norm_ref = q.trim().to_ascii_uppercase();
+    out |= index_core::build_bitmap_from_ref_strs_lenient(state.catalog(), &[norm_ref.as_str()]);
     for card_index in state.resolve_card_indices_by_collector_number(q) {
         out.insert(card_index);
     }
@@ -1772,6 +1778,7 @@ mod tests {
                     bitmap: allowed,
                     nonunique_bitmap: RoaringBitmap::new(),
                     allow_all_nonuniques: true,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -1812,6 +1819,7 @@ mod tests {
                     bitmap: excluded,
                     nonunique_bitmap: RoaringBitmap::new(),
                     allow_all_nonuniques: false,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -1880,6 +1888,7 @@ mod tests {
                     bitmap: allowed,
                     nonunique_bitmap: RoaringBitmap::new(),
                     allow_all_nonuniques: true,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -1991,8 +2000,10 @@ mod tests {
             dir: SortDir::Desc,
         };
         let (pr, _) = page_cards_v2_sorted(state.index().as_ref(), &bmp, None, None, 2, Some(&ref_desc), false).unwrap();
-        assert_eq!(pr[0].reference, "ALT_COREKS_B_AX_01_U_1");
-        assert_eq!(pr[1].reference, "ALT_CORE_B_AX_01_U_1");
+        // Lexicographical reference order: ASCII '_' (95) > 'K' (75), so `ALT_CORE_...` sorts
+        // after `ALT_COREKS_...` in asc and first in desc (matching non-unique reference sort).
+        assert_eq!(pr[0].reference, "ALT_CORE_B_AX_01_U_1");
+        assert_eq!(pr[1].reference, "ALT_COREKS_B_AX_01_U_1");
     }
 
     #[test]

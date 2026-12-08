@@ -1606,3 +1606,473 @@ async fn search_supports_four_line_match_count_subtypes_i18n_debug_flag_and_boun
     // SA-004: effective version incorporates nonunique/manifest.json (> fixture unique 0).
     assert!(server.app.current_built_at_secs() > 0);
 }
+
+#[tokio::test]
+async fn audit_regressions_collector_variations_sorting_frontier_text_and_rules_5() {
+    use roaring::RoaringBitmap;
+
+    let root = std::env::temp_dir().join(format!("audit_reg_{}", uuid::Uuid::new_v4()));
+    let _guard = TempGuard(root.clone());
+    let idx_dir = root.join("idx");
+    let bundle_dir = idx_dir.join("ALL_SETS");
+    let id_gd_dir = bundle_dir.join("id_gd");
+    fs::create_dir_all(&id_gd_dir).unwrap();
+    fs::create_dir_all(bundle_dir.join("factions")).unwrap();
+    fs::create_dir_all(bundle_dir.join("status")).unwrap();
+
+    // Two unique families: CORE (AX_06, collector 011) and COREKS (AX_06, collector 011)
+    // plus an ALIZE family (LY_39, collector 045) with an OOF unique (playable YZ = code 6).
+    fs::write(
+        bundle_dir.join("manifest.json"),
+        r#"{"version":1,"set":"ALL_SETS","kind":"merge","built_at_secs":100,"card_count":3,"id_gd_count":0,"total_bit_span":3,"family_count":3}"#,
+    )
+    .unwrap();
+    fs::write(
+        bundle_dir.join("catalog.json"),
+        r#"{
+  "set": "ALL_SETS",
+  "faction_order": ["AX", "BR", "LY", "MU", "OR", "YZ"],
+  "families": [
+    {
+      "start_bit": 0, "faction": "AX", "family_number": "06", "family_id": "AX_06",
+      "source_set": "CORE", "max_unique_id": 1, "card_count": 1,
+      "first_reference": "ALT_CORE_B_AX_06_U_1",
+      "name": { "en_US": "Core Mech", "de_DE": "Die Gießerei" },
+      "artist": "Artist", "card_sub_types": [],
+      "set": { "reference": "CORE", "name": "Beyond the Gates", "code": "BTG" },
+      "card_family_id": 100, "collector_family_number": "011"
+    },
+    {
+      "start_bit": 1, "faction": "AX", "family_number": "06", "family_id": "AX_06",
+      "source_set": "COREKS", "max_unique_id": 1, "card_count": 1,
+      "first_reference": "ALT_COREKS_B_AX_06_U_1",
+      "name": { "en_US": "CoreKS Mech" },
+      "artist": "Artist", "card_sub_types": [],
+      "set": { "reference": "COREKS", "name": "Beyond the Gates KS", "code": "BTG" },
+      "card_family_id": 100, "collector_family_number": "011"
+    },
+    {
+      "start_bit": 2, "faction": "LY", "family_number": "39", "family_id": "LY_39",
+      "source_set": "ALIZE", "max_unique_id": 1, "card_count": 1,
+      "first_reference": "ALT_ALIZE_B_LY_39_U_1",
+      "name": { "en_US": "Frost Bard" },
+      "artist": "Artist", "card_sub_types": [],
+      "set": { "reference": "ALIZE", "name": "Trial by Frost", "code": "TBF" },
+      "card_family_id": 200, "collector_family_number": "045"
+    }
+  ],
+  "total_bit_span": 3
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        bundle_dir.join("idgd_catalog.json"),
+        r#"{"set":"ALL_SETS","entries":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        bundle_dir.join("stats_summary.json"),
+        r#"{"version":1,"set":"ALL_SETS","total_cards_indexed":3,"fields":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        bundle_dir.join("factions_summary.json"),
+        r#"{"version":1,"set":"ALL_SETS","total_cards_indexed":3,"source":"mainFaction.reference","factions":[{"reference":"AX","card_count":2,"bitmap_file":"factions/AX.roar"},{"reference":"YZ","card_count":1,"bitmap_file":"factions/YZ.roar"}],"unknown_count":0,"bitmap_dir":"factions"}"#,
+    )
+    .unwrap();
+    let mut cards_bin = vec![0u8; 3 * 32];
+    cards_bin[0] = 1; // AX
+    cards_bin[32] = 1; // AX
+    cards_bin[64] = 6; // YZ (OOF unique in LY family)
+    fs::write(bundle_dir.join("cards.bin"), cards_bin).unwrap();
+
+    let write_roar = |p: PathBuf, bits: &[u32]| {
+        let bm = RoaringBitmap::from_iter(bits.iter().copied());
+        let mut bytes = Vec::new();
+        bm.serialize_into(&mut bytes).unwrap();
+        fs::write(p, bytes).unwrap();
+    };
+    write_roar(bundle_dir.join("factions/AX.roar"), &[0, 1]);
+    write_roar(bundle_dir.join("factions/YZ.roar"), &[2]);
+    write_roar(bundle_dir.join("status/banned.roar"), &[1]);
+
+    // Build non-unique CardsData covering CORE, COREKS, ALIZE, DUSTERCB, EOLE, FUGUE.
+    let cardsdata = root.join("cardsdata");
+    let csv_root = cardsdata.join("data/csv");
+    for set in ["CORE", "COREKS", "ALIZE", "DUSTERCB", "EOLE", "FUGUE"] {
+        fs::create_dir_all(csv_root.join("NonUnique").join(set)).unwrap();
+    }
+    fs::write(
+        csv_root.join("Sets.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n\
+CORE,Beyond the Gates,Au-dela des Portes,,,\n\
+COREKS,Beyond the Gates KS,Au-dela des Portes KS,,,\n\
+ALIZE,Trial by Frost,L'Epreuve du Givre,,,\n\
+DUSTERCB,Seeds of Unity CB,Graines d'Unite CB,,,\n\
+EOLE,Roots of Chaos,Racines du Chaos,,,\n\
+FUGUE,Fugue,Fugue,,,\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("Artists.csv"), "Id,NickName\n1,Artist\n").unwrap();
+    fs::write(
+        csv_root.join("CardTypes.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n\
+CHARACTER,Character,Personnage,,,\n\
+HERO,Hero,Heros,,,\n\
+TOKEN,Token,Jeton,,,\n\
+TOKEN_MANA,Mana Token,Jeton Mana,,,\n\
+TOKEN_LANDMARK_PERMANENT,Landmark Token,Jeton Repere,,,\n\
+LANDMARK_PERMANENT,Landmark Permanent,Repere Permanent,,,\n\
+EXPEDITION_PERMANENT,Expedition Permanent,Permanent d'Expedition,,,\n\
+FOILER,Foiler,Foiler,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardFamilies.csv"),
+        "Id,Reference,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n\
+100,AX_06,CHARACTER,Core Mech,Meca Core,,Die Gießerei,\n\
+200,LY_39,CHARACTER,Frost Bard,Barde Givre,,,\n\
+300,AX_01,HERO,Sierra,Sierra,,,\n\
+400,OR_31,TOKEN,Ordis Recruit,Recrue Ordis,,,\n\
+500,NE_01,TOKEN_MANA,Mana Orb,Orbe de Mana,,,\n\
+550,NE_55,FOILER,Foiler,Foiler,,,\n\
+600,AX_17,CHARACTER,Suspended Axiom,Axiom Suspendu,,,\n\
+700,LY_29,CHARACTER,Suspended Lyra,Lyra Suspendue,,,\n\
+800,EO_75,HERO,Chaos Hero,Heros Chaos,,,\n\
+900,EO_100,EXPEDITION_PERMANENT,Gear Blade,Lame d'Equipement,,,\n\
+950,EO_101,LANDMARK_PERMANENT,Ancient Landmark,Repere Ancien,,,\n\
+960,NE_02,TOKEN_LANDMARK_PERMANENT,Landmark Token,Jeton Repere,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardFamilySubTypes.csv"),
+        "CardFamilyId,CardSubTypeReference\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("CardSubTypes.csv"), "Reference,Name_en_US\n").unwrap();
+    fs::write(
+        csv_root.join("Keywords.csv"),
+        "Reference,DisplayWeb_en_US,DisplayWeb_fr_FR,DisplayWeb_es_ES,DisplayWeb_de_DE,DisplayWeb_it_IT\n\
+FLEETING,Fleeting,Fugace,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("Factions.csv"),
+        "Reference,Name_en_US\nAX,Axiom\nLY,Lyra\nOR,Ordis\nYZ,Yzmir\nNE,Neutral\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("EffectFragments.csv"),
+        "IdGd,Type,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n\
+23,TRIGGER,,,[],[],[],[],[]\n\
+191,CONDITION,,,[],[],[],[],[]\n\
+500,OUTPUT,,,\"(If I leave the Expedition zone, remove me from the game.)\",\"(Si je quitte la zone d'Expedition, retirez-moi de la partie.)\",,,\n\
+501,OUTPUT,,,Gain [FLEETING].,Gagnez [FLEETING].,,,\n",
+    )
+    .unwrap();
+
+    let hdr = "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n";
+    fs::write(
+        csv_root.join("NonUnique/CORE/NonUniquePrints.csv"),
+        format!(
+            "{hdr}\
+1,ALT_CORE_B_AX_06_R1,100,CORE,AX,R,B,0,1,BTG-011-R-EN,2,2,2,2,2,,,0,0,0\n\
+2,ALT_CORE_B_AX_01_C,300,CORE,AX,C,B,0,1,BTG-001-H-EN,,,,,,2,2,0,0,0\n\
+3,ALT_CORE_B_OR_31_C,400,CORE,OR,C,B,0,1,BTG-186-T-EN,0,0,1,1,1,,,0,0,0\n\
+4,ALT_CORE_B_AX_17_R1,600,CORE,AX,R,B,0,1,BTG-017-R-EN,3,3,2,2,2,,,0,0,0\n\
+5,ALT_CORE_A_LY_29_C,700,CORE,LY,C,A,0,1,BTG-080-C-EN,2,2,1,1,1,,,0,0,0\n\
+6,ALT_CORE_B_NE_01_C,500,CORE,NE,C,B,0,1,BTG-190-T-EN,,,,,,,,0,0,0\n\
+7,ALT_CORE_B_NE_55_C,550,CORE,NE,C,B,0,1,BTG-199-C-EN,,,,,,,,0,0,0\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("NonUnique/CORE/PrintEffectFragments.csv"),
+        "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n\
+1,501,1,23,191\n\
+3,500,1,23,191\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("NonUnique/COREKS/NonUniquePrints.csv"),
+        format!("{hdr}10,ALT_COREKS_B_AX_06_C,100,COREKS,AX,C,B,0,1,BTG-011-C-EN,2,2,2,2,2,,,0,0,0\n"),
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("NonUnique/COREKS/PrintEffectFragments.csv"),
+        "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("NonUnique/ALIZE/NonUniquePrints.csv"),
+        format!("{hdr}20,ALT_ALIZE_B_LY_39_R2,200,ALIZE,YZ,R,B,0,1,TBF-045-F-EN,3,3,3,3,3,,,0,0,0\n"),
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("NonUnique/ALIZE/PrintEffectFragments.csv"),
+        "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n",
+    )
+    .unwrap();
+    // Serialized collector-booster print with product == "P" + a regular promo print with product == "P".
+    fs::write(
+        csv_root.join("NonUnique/DUSTERCB/NonUniquePrints.csv"),
+        format!(
+            "{hdr}\
+30,ALT_DUSTERCB_P_AX_06_E_001,100,DUSTERCB,AX,E,P,1,1,SDU-011-E-EN,2,2,2,2,2,,,0,0,0\n\
+31,ALT_DUSTERCB_P_AX_06_C,100,DUSTERCB,AX,C,P,0,1,SDU-012-C-EN,2,2,2,2,2,,,0,0,0\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("NonUnique/DUSTERCB/PrintEffectFragments.csv"),
+        "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n",
+    )
+    .unwrap();
+    // 5-segment promo Hero ROC-A-075-H-EN + Expedition Permanent ROC-100 + Landmark ROC-101 + Landmark Token ROC-102.
+    fs::write(
+        csv_root.join("NonUnique/EOLE/NonUniquePrints.csv"),
+        format!(
+            "{hdr}\
+40,ALT_EOLE_A_AX_75_C,800,EOLE,AX,C,A,0,1,ROC-A-075-H-EN,,,,,,2,2,0,0,0\n\
+41,ALT_EOLE_B_AX_100_C,900,EOLE,AX,C,B,0,1,ROC-100-C-EN,2,2,,,,,,0,0,0\n\
+42,ALT_EOLE_B_AX_101_C,950,EOLE,AX,C,B,0,1,ROC-101-C-EN,2,2,,,,,,0,0,0\n\
+43,ALT_EOLE_B_NE_02_C,960,EOLE,NE,C,B,0,1,ROC-102-T-EN,,,,,,,,0,0,0\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("NonUnique/EOLE/PrintEffectFragments.csv"),
+        "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n",
+    )
+    .unwrap();
+    // FUGUE set card (forbidden in Frontier).
+    fs::write(
+        csv_root.join("NonUnique/FUGUE/NonUniquePrints.csv"),
+        format!("{hdr}50,ALT_FUGUE_B_AX_06_E,100,FUGUE,AX,E,B,0,1,NEJ-011-E-EN,2,2,2,2,2,,,0,0,0\n"),
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("NonUnique/FUGUE/PrintEffectFragments.csv"),
+        "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n",
+    )
+    .unwrap();
+
+    build_nonunique_index(
+        &cardsdata,
+        &[
+            "CORE".into(),
+            "COREKS".into(),
+            "ALIZE".into(),
+            "DUSTERCB".into(),
+            "EOLE".into(),
+            "FUGUE".into(),
+        ],
+        &bundle_dir,
+    )
+    .unwrap();
+
+    // Formats dir with sibling `formats.json` (testing both sibling auto-exclusion AND explicit).
+    let formats_dir = root.join("formats");
+    fs::create_dir_all(&formats_dir).unwrap();
+    fs::write(
+        formats_dir.join("manifest.json"),
+        r#"[
+  {"id":"frontier_s05","name":"Frontier S5","path":"frontier.s05.json","version":1},
+  {"id":"frontier_explicit","name":"Frontier Explicit","path":"frontier.explicit.json","version":1}
+]"#,
+    )
+    .unwrap();
+    fs::write(
+        formats_dir.join("frontier.s05.json"),
+        r#"{"id":"frontier_s05","version":1,"included_refs":["ALT_CORE_B_AX_06_U_1"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        formats_dir.join("frontier.explicit.json"),
+        r#"{"id":"frontier_explicit","version":1,"excluded_nonunique_sets":["FUGUE"],"excluded_nonunique_patterns":["AX_17_R1","LY_29"],"included_refs":["ALT_CORE_B_AX_06_U_1"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        formats_dir.join("formats.json"),
+        r#"{
+  "formats": [
+    {
+      "code": "frontier",
+      "forbiddenSets": ["FUGUE"],
+      "banned": [],
+      "suspended": ["AX_17_R1", "LY_29"],
+      "seasons": [
+        { "code": "S5", "uniqueAllowlist": "frontier.s05.json", "banned": [], "suspended": [] }
+      ]
+    }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let mut settings = ServerState::for_test(load_index(Path::new(FIXTURE_INDEX)).unwrap())
+        .settings
+        .as_ref()
+        .clone();
+    settings.index.path = Some(bundle_dir.to_string_lossy().into_owned());
+    settings.formats = Some(uniques_http_api::FormatsSettings {
+        source: uniques_http_api::FormatsSourceConfig::Disk {
+            path: formats_dir.to_string_lossy().into_owned(),
+        },
+        reload_interval_secs: 0,
+    });
+    let app_state = load_app_state(&settings).unwrap();
+    let server = ServerState {
+        app: std::sync::Arc::new(app_state),
+        settings: std::sync::Arc::new(settings),
+    };
+
+    // 1. V-H9: collectorNumber matches -F OOF rare, -H Hero, -T Token, and 5-segment ROC-A-075.
+    let (s, b) = get_json(&server, "/api/v2/search?collectorNumber=TBF-045").await;
+    assert_eq!(s, 200);
+    let refs: Vec<&str> = b["cards"].as_array().unwrap().iter().map(|c| c["reference"].as_str().unwrap()).collect();
+    assert!(refs.contains(&"ALT_ALIZE_B_LY_39_R2"), "TBF-045 must match -F-EN OOF rare: {refs:?}");
+    assert!(refs.contains(&"ALT_ALIZE_B_LY_39_U_1"));
+
+    let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=BTG-001").await;
+    assert_eq!(b["cards"][0]["reference"], "ALT_CORE_B_AX_01_C");
+    let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=BTG-186").await;
+    assert_eq!(b["cards"][0]["reference"], "ALT_CORE_B_OR_31_C");
+    let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=ROC-075").await;
+    assert_eq!(b["cards"][0]["reference"], "ALT_EOLE_A_AX_75_C");
+    let (_, b) = get_json(&server, "/api/v2/search?collectorNumber=ROC-A-075").await;
+    assert_eq!(b["cards"][0]["reference"], "ALT_EOLE_A_AX_75_C");
+
+    // 2. V-H10: variation[]=promo excludes serialized product=P cards; variation[]=serialized returns only serialized.
+    let (_, b) = get_json(&server, "/api/v2/search?variation[]=promo").await;
+    let promo_refs: Vec<&str> = b["cards"].as_array().unwrap().iter().map(|c| c["reference"].as_str().unwrap()).collect();
+    assert_eq!(promo_refs, vec!["ALT_DUSTERCB_P_AX_06_C"]);
+    let (_, b) = get_json(&server, "/api/v2/search?variation[]=serialized").await;
+    let ser_refs: Vec<&str> = b["cards"].as_array().unwrap().iter().map(|c| c["reference"].as_str().unwrap()).collect();
+    assert_eq!(ser_refs, vec!["ALT_DUSTERCB_P_AX_06_E_001"]);
+
+    // 3. V-H11 & V-H12: sort=reference:asc/desc is strictly monotonic across CORE & COREKS mixed streams.
+    for dir in ["asc", "desc"] {
+        let (_, b) = get_json(&server, &format!("/api/v2/search?sort=reference:{dir}&limit=50")).await;
+        let refs: Vec<&str> = b["cards"].as_array().unwrap().iter().map(|c| c["reference"].as_str().unwrap()).collect();
+        let mut expected = refs.clone();
+        expected.sort();
+        if dir == "desc" {
+            expected.reverse();
+        }
+        assert_eq!(refs, expected, "sort=reference:{dir} must be strictly monotonic");
+    }
+
+    // sort=collector:asc places CORE BTG-011 before COREKS BTG-011, puts OOF TBF-045-F right next to
+    // TBF-045-U, and places 5-segment ROC-A-075 BEFORE ROC-100 (not at u32::MAX!).
+    let (_, b) = get_json(&server, "/api/v2/search?sort=collector:asc&limit=50").await;
+    let col_refs: Vec<&str> = b["cards"].as_array().unwrap().iter().map(|c| c["reference"].as_str().unwrap()).collect();
+    let pos = |r: &str| col_refs.iter().position(|x| *x == r).unwrap();
+    assert!(pos("ALT_CORE_B_AX_06_R1") < pos("ALT_CORE_B_AX_06_U_1"));
+    assert!(pos("ALT_CORE_B_AX_06_U_1") < pos("ALT_COREKS_B_AX_06_C"));
+    assert!(pos("ALT_COREKS_B_AX_06_C") < pos("ALT_COREKS_B_AX_06_U_1"));
+    assert_eq!(
+        pos("ALT_ALIZE_B_LY_39_R2").abs_diff(pos("ALT_ALIZE_B_LY_39_U_1")),
+        1,
+        "OOF R2 and OOF unique of TBF-045 must be adjacent under sort=collector:asc: {col_refs:?}"
+    );
+    assert!(
+        pos("ALT_EOLE_A_AX_75_C") < pos("ALT_EOLE_B_AX_100_C"),
+        "5-segment ROC-A-075-H-EN must sort before ROC-100-C-EN: {col_refs:?}"
+    );
+    let (_, b_desc) = get_json(&server, "/api/v2/search?sort=collector:desc&limit=50").await;
+    let col_refs_desc: Vec<&str> = b_desc["cards"].as_array().unwrap().iter().map(|c| c["reference"].as_str().unwrap()).collect();
+    let mut expected_desc = col_refs.clone();
+    expected_desc.reverse();
+    assert_eq!(col_refs_desc, expected_desc, "sort=collector:desc must be exact reverse of asc");
+
+    // 4. V-H5: Both sibling `formats.json` (`frontier_s05`) AND explicit format exclusions
+    // (`frontier_explicit`) exclude FUGUE, AX_17_R1, LY_29 (incl. alt-art), TOKEN*, and FOILER,
+    // while keeping legal HERO in allowed sets and allowlisted Unique!
+    for fmt_id in ["frontier_s05", "frontier_explicit"] {
+        let (_, b) = get_json(&server, &format!("/api/v2/search?format={fmt_id}&limit=50")).await;
+        let fr_refs: Vec<&str> = b["cards"].as_array().unwrap().iter().map(|c| c["reference"].as_str().unwrap()).collect();
+        assert!(fr_refs.contains(&"ALT_CORE_B_AX_06_U_1"), "{fmt_id}: allowlisted unique legal");
+        assert!(!fr_refs.contains(&"ALT_COREKS_B_AX_06_U_1"), "{fmt_id}: non-allowlisted unique excluded");
+        assert!(fr_refs.contains(&"ALT_CORE_B_AX_01_C"), "{fmt_id}: legal HERO stays in Frontier");
+        assert!(!fr_refs.contains(&"ALT_FUGUE_B_AX_06_E"), "{fmt_id}: FUGUE excluded by forbiddenSets");
+        assert!(!fr_refs.contains(&"ALT_CORE_B_AX_17_R1"), "{fmt_id}: AX_17_R1 excluded by suspended");
+        assert!(!fr_refs.contains(&"ALT_CORE_A_LY_29_C"), "{fmt_id}: alt-art LY_29 excluded by suspended");
+        assert!(!fr_refs.contains(&"ALT_CORE_B_OR_31_C"), "{fmt_id}: TOKEN excluded from Frontier");
+        assert!(!fr_refs.contains(&"ALT_CORE_B_NE_01_C"), "{fmt_id}: TOKEN_MANA excluded from Frontier");
+        assert!(!fr_refs.contains(&"ALT_EOLE_B_NE_02_C"), "{fmt_id}: TOKEN_LANDMARK_PERMANENT excluded from Frontier");
+        assert!(!fr_refs.contains(&"ALT_CORE_B_NE_55_C"), "{fmt_id}: FOILER excluded from Frontier");
+    }
+
+    // Check legalFormats on individual cards via /api/v2/card/{ref}.
+    let (_, fugue_card) = get_json(&server, "/api/v2/card/ALT_FUGUE_B_AX_06_E").await;
+    assert_eq!(fugue_card["legalFormats"], serde_json::json!([]));
+    let (_, foiler_card) = get_json(&server, "/api/v2/card/ALT_CORE_B_NE_55_C").await;
+    assert_eq!(foiler_card["legalFormats"], serde_json::json!([]));
+    let (_, hero_card) = get_json(&server, "/api/v2/card/ALT_CORE_B_AX_01_C").await;
+    assert_eq!(
+        hero_card["legalFormats"],
+        serde_json::json!(["frontier_explicit", "frontier_s05"])
+    );
+
+    // 5. V-M1: Non-unique mainEffect preserves [Keyword] brackets.
+    let (_, core_r1) = get_json(&server, "/api/v2/card/ALT_CORE_B_AX_06_R1").await;
+    assert_eq!(core_r1["mainEffect"]["fr_FR"], "Gagnez [Fugace].");
+
+    // 6. V-M11: Reminder-only vanilla Token matches hasNoEffect=true.
+    let (_, b) = get_json(&server, "/api/v2/search?hasNoEffect=true&cardType[]=TOKEN").await;
+    assert_eq!(b["iter"]["total"], 1);
+    assert_eq!(b["cards"][0]["reference"], "ALT_CORE_B_OR_31_C");
+
+    // 7. V-M14: Case-insensitive unique refs across /api/v2/card, ?ref[]=, and ?q=.
+    let (s, c) = get_json(&server, "/api/v2/card/alt_core_b_ax_06_u_1").await;
+    assert_eq!(s, 200);
+    assert_eq!(c["reference"], "ALT_CORE_B_AX_06_U_1");
+    let (_, b) = get_json(&server, "/api/v2/search?ref[]=alt_core_b_ax_06_u_1").await;
+    assert_eq!(b["iter"]["total"], 1);
+    let (_, b) = get_json(&server, "/api/v2/search?q=alt_core_b_ax_06_u_1").await;
+    assert_eq!(b["iter"]["total"], 1);
+
+    // 8. V-M16: banned=false excludes banned unique (ALT_COREKS_B_AX_06_U_1) without allocating full span.
+    let (_, b) = get_json(&server, "/api/v2/search?kind=unique&banned=false").await;
+    assert_eq!(b["iter"]["total"], 2);
+
+    // 9. V-L4: German eszett folding finds Die Gießerei via q=giesserei.
+    let (_, b) = get_json(&server, "/api/v2/search?q=giesserei").await;
+    assert!(b["iter"]["total"].as_u64().unwrap() >= 2);
+
+    // 10. V-L5 & Rules 5.0: bare cardTypes=, rarity=E, PERMANENT alias, set=core,CORE dedup.
+    let (_, b) = get_json(&server, "/api/v2/search?cardTypes=TOKEN_MANA,EXPEDITION_PERMANENT").await;
+    assert_eq!(b["iter"]["total"], 2);
+    let (_, b) = get_json(&server, "/api/v2/search?cardType[]=PERMANENT").await;
+    assert_eq!(b["iter"]["total"], 1);
+    assert_eq!(b["cards"][0]["reference"], "ALT_EOLE_B_AX_101_C");
+    let (_, b) = get_json(&server, "/api/v2/search?rarity[]=E").await;
+    assert_eq!(b["iter"]["total"], 2);
+    let (s, b_core_mix) = get_json(&server, "/api/v2/search?set=core,CORE").await;
+    assert_eq!(s, 200);
+    let (_, b_core_upper) = get_json(&server, "/api/v2/search?set=CORE").await;
+    assert_eq!(b_core_mix["iter"]["total"], b_core_upper["iter"]["total"]);
+    assert!(b_core_mix["iter"]["total"].as_u64().unwrap() > 1);
+    let (s_cards, b_cards_core) = get_json(&server, "/api/v2/cards?set=core,CORE").await;
+    assert_eq!(s_cards, 200);
+    assert_eq!(b_cards_core["iter"]["total"], 1);
+    assert_eq!(b_cards_core["cards"][0]["reference"], "ALT_CORE_B_AX_06_U_1");
+
+    // 11. V-H13: POST /api/v2/collection accepts lowercase mixed unique + non-unique refs via O(1) lookup.
+    let col_resp = app(server.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v2/collection/mixed-lower")
+                .header("content-type", "text/plain")
+                .body(Body::from("alt_core_b_ax_06_u_1\nalt_core_b_ax_06_r1\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(col_resp.status(), 200);
+    let col_body: serde_json::Value =
+        serde_json::from_slice(&col_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(col_body["count"], 2);
+}

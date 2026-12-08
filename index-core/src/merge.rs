@@ -491,6 +491,7 @@ fn merge_id_gd(
 ) -> Result<(usize, BTreeMap<u32, u64>, MergedIdGdMeta)> {
     let out_dir = out.join("id_gd");
     fs::create_dir_all(&out_dir)?;
+    crate::roar_io::remove_roar_files_in_dir(&out_dir)?;
 
     let src_by_set: HashMap<&str, &SourceIndex> = sources.iter().map(|s| (s.set.as_str(), s)).collect();
 

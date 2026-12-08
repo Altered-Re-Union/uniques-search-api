@@ -1,5 +1,6 @@
 use crate::compact::CompactCardFields;
-use anyhow::{Context, Result};
+use crate::roar_io::write_roar_if_nonempty;
+use anyhow::Result;
 use roaring::RoaringBitmap;
 use std::collections::BTreeMap;
 use std::fs;
@@ -87,22 +88,15 @@ pub struct FactionIndex {
 }
 
 impl FactionIndex {
-    /// Write non-empty faction bitmaps as `factions/{REFERENCE}.roar`.
+    /// Write non-empty faction bitmaps as `factions/{REFERENCE}.roar`, removing stale files for
+    /// factions absent on an in-place rebuild.
     pub fn write_dir(&self, factions_root: &Path) -> Result<()> {
         fs::create_dir_all(factions_root)?;
+        let empty = RoaringBitmap::new();
         for faction in Faction::ALL {
-            let Some(bitmap) = self.buckets.get(&faction) else {
-                continue;
-            };
-            if bitmap.is_empty() {
-                continue;
-            }
+            let bitmap = self.buckets.get(&faction).unwrap_or(&empty);
             let path = factions_root.join(format!("{}.roar", faction.reference()));
-            let mut bytes = Vec::new();
-            bitmap
-                .serialize_into(&mut bytes)
-                .with_context(|| format!("serialize faction {}", faction.reference()))?;
-            fs::write(&path, bytes)?;
+            write_roar_if_nonempty(&path, bitmap)?;
         }
         Ok(())
     }

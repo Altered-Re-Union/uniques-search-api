@@ -123,7 +123,7 @@ pub fn build(
             &mut per_line_bitmaps,
             &mut idgd_catalog_builder,
             &mut compact_cards,
-        );
+        )?;
     }
 
     let write_progress = WriteProgress::start();
@@ -242,7 +242,7 @@ pub fn build_from_cardsdata(
             &mut stat_index,
             &mut faction_index,
             &mut status,
-        );
+        )?;
         progress.inc();
     }
 
@@ -257,7 +257,7 @@ pub fn build_from_cardsdata(
             &mut per_line_bitmaps,
             &mut idgd_catalog_builder,
             &mut compact_cards,
-        );
+        )?;
     }
 
     let write_progress = WriteProgress::start();
@@ -320,7 +320,7 @@ fn index_one_card(
     )?;
     let card_index = catalog_builder.on_card(&file.parsed, &card)?;
 
-    let mut process = || {
+    let mut process = || -> Result<()> {
         apply_card_index(
             card_index,
             &card,
@@ -331,17 +331,18 @@ fn index_one_card(
             stat_index,
             faction_index,
             status,
-        );
+        )
     };
 
     let process_ns = if measure_phases || profile.is_some() {
-        let ((), ns) = BuildProfile::time(&mut process);
+        let (res, ns) = BuildProfile::time(&mut process);
+        res?;
         if let Some(p) = profile.as_mut() {
             p.process_ns += ns;
         }
         ns
     } else {
-        process();
+        process()?;
         0
     };
 
@@ -366,7 +367,7 @@ fn apply_card_index(
     stat_index: &mut StatIndexBuilder,
     faction_index: &mut FactionIndexBuilder,
     status: &mut StatusFlagsBuilder,
-) {
+) -> Result<()> {
     status.insert(card_index, card);
 
     let occurrences = effects_from_card(card);
@@ -374,7 +375,7 @@ fn apply_card_index(
         idgd_catalog_builder.record_first(occ);
         bitmaps.insert(occ.id_gd, card_index);
     }
-    let compact = compact_fields_from_card(card);
+    let compact = compact_fields_from_card(card)?;
 
     for (line, id_gd) in id_gds_per_effect_line(card) {
         per_line_bitmaps.insert(id_gd, line, card_index);
@@ -384,6 +385,7 @@ fn apply_card_index(
     stat_index.insert(card_index, &compact);
     faction_index.insert(card_index, &compact);
     compact_cards.push((card_index, compact));
+    Ok(())
 }
 
 fn write_index_outputs(
@@ -403,6 +405,7 @@ fn write_index_outputs(
     let id_gd_dir = set_out.join("id_gd");
     fs_create_dir_all(set_out)?;
     catalog.save(&set_out.join("catalog.json"))?;
+    crate::roar_io::remove_roar_files_in_dir(&id_gd_dir)?;
     let bitmap_bytes = bitmaps.write_dir(&id_gd_dir)?;
     let per_line_bitmap_bytes = per_line_bitmaps.write_dir(&id_gd_dir)?;
     let idgd_catalog = idgd_catalog_builder.build(

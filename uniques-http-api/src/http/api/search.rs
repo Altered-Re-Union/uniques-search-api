@@ -562,8 +562,6 @@ fn page_by_family_sort(
     let mut remaining_skip = offset as u64;
     let mut out = Vec::with_capacity(limit);
 
-    let catalog = unique.catalog();
-
     while out.len() < limit {
         // Advance `current_u` to next non-empty family span if needed.
         if current_u.is_none() {
@@ -630,10 +628,14 @@ fn page_by_family_sort(
             break;
         };
 
-        let ord = match catalog.family_index_for_bit(u_range.start) {
-            Ok(fam_idx) => compare_nu_vs_family(nu_ref, nu_idx, unique, fam_idx, &sort.field, sort.dir),
-            Err(_) => Ordering::Less,
-        };
+        let ord = compare_nu_vs_family(
+            nu_ref,
+            nu_idx,
+            unique,
+            u_range.family_index,
+            &sort.field,
+            sort.dir,
+        );
 
         if ord != Ordering::Greater {
             nu_pos += 1;
@@ -695,11 +697,9 @@ fn compare_nu_vs_family(
     let nu_faction = nu_meta.map(|m| m.faction.as_str()).unwrap_or("");
     let u_set = fam.source_set.as_deref().unwrap_or(&catalog.set);
 
-    let nu_num = nu_meta
-        .and_then(|m| m.collector_number.as_deref())
-        .and_then(|s| s.split('-').nth(1))
-        .and_then(|seg| seg.parse::<u32>().ok())
-        .unwrap_or(u32::MAX);
+    let nu_num = crate::index::loader::nonunique::parse_collector_number(
+        nu_meta.and_then(|m| m.collector_number.as_deref()),
+    );
     let u_col_str = fam
         .collector_family_number
         .as_deref()
@@ -741,20 +741,12 @@ fn compare_nu_vs_family(
                 .and_then(|m| m.set_code.as_deref())
                 .unwrap_or(nu_set);
             let u_code = fam.set.code.as_deref().unwrap_or(u_set);
-            let ord = (
-                nu_code,
-                faction_sort_rank(nu_faction),
-                nu_num,
-                set_release_rank(nu_set),
-                nu_ref,
-            )
-                .cmp(&(
-                    u_code,
-                    faction_sort_rank(&fam.faction),
-                    u_num,
-                    set_release_rank(u_set),
-                    fam.first_reference.as_str(),
-                ));
+            let ord = (nu_code, nu_num, set_release_rank(nu_set), nu_ref).cmp(&(
+                u_code,
+                u_num,
+                set_release_rank(u_set),
+                fam.first_reference.as_str(),
+            ));
             if dir == SortDir::Desc {
                 ord.reverse()
             } else {
@@ -1111,7 +1103,14 @@ fn parse_card_types(params: &QueryMultiMap) -> Vec<String> {
     let mut out = Vec::new();
     for v in collect_multi_values(
         params,
-        &["cardType[]", "cardType", "type[]", "type", "cardTypes[]"],
+        &[
+            "cardType[]",
+            "cardType",
+            "type[]",
+            "type",
+            "cardTypes[]",
+            "cardTypes",
+        ],
     ) {
         let upper = match v.to_ascii_uppercase().as_str() {
             "PERMANENT" => "LANDMARK_PERMANENT".to_string(),

@@ -468,15 +468,14 @@ fn build_unique_search_bitmap(
     cards_req.sort = None;
     cards_req.q = None;
     let mut bitmap = build_bitmap(unique, format_index, collections, &cards_req)?;
-    let total_bit_span = unique.catalog().total_bit_span;
     if let Some(banned) = req.banned {
-        bitmap &= bool_bitmap(banned, unique.banned(), total_bit_span);
+        apply_bool_flag(&mut bitmap, banned, unique.banned());
     }
     if let Some(errated) = req.errated {
-        bitmap &= bool_bitmap(errated, unique.errated(), total_bit_span);
+        apply_bool_flag(&mut bitmap, errated, unique.errated());
     }
     if let Some(suspended) = req.suspended {
-        bitmap &= bool_bitmap(suspended, unique.suspended(), total_bit_span);
+        apply_bool_flag(&mut bitmap, suspended, unique.suspended());
     }
     if let Some(family_id) = req.family {
         let mut fam_bmp = RoaringBitmap::new();
@@ -537,6 +536,14 @@ fn intersect(acc: &mut Option<RoaringBitmap>, bitmap: RoaringBitmap) {
         Some(current) => current & bitmap,
         None => bitmap,
     });
+}
+
+fn apply_bool_flag(bitmap: &mut RoaringBitmap, value: bool, flag_bitmap: &RoaringBitmap) {
+    if value {
+        *bitmap &= flag_bitmap;
+    } else {
+        *bitmap -= flag_bitmap;
+    }
 }
 
 fn bool_bitmap(value: bool, flag_bitmap: &RoaringBitmap, total: u32) -> RoaringBitmap {

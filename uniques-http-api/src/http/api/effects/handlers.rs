@@ -4,7 +4,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use crate::http::api::cards::models::EffectCombineMode;
-use crate::http::api::cards::parse::{parse_match_count_with_max, parse_query_multimap};
+use crate::http::api::cards::parse::{
+    parse_match_count_with_max, parse_query_multimap, QueryMultiMap,
+};
 use crate::http::api::error::{bad_request, map_query_error, ApiResult};
 use crate::http::api::search::{parse_kind, parse_request as parse_search_request};
 use crate::http::ServerState;
@@ -82,6 +84,21 @@ pub async fn get_effects_filtered(
     RawQuery(query): RawQuery,
 ) -> ApiResult<Json<EffectsFilteredResponse>> {
     let params = parse_query_multimap(query.as_deref())?;
+    respond_effects_filtered(&server, &params)
+}
+
+pub async fn post_effects_filtered(
+    State(server): State<ServerState>,
+    body: String,
+) -> ApiResult<Json<EffectsFilteredResponse>> {
+    let params = parse_query_multimap(Some(&body))?;
+    respond_effects_filtered(&server, &params)
+}
+
+fn respond_effects_filtered(
+    server: &ServerState,
+    params: &QueryMultiMap,
+) -> ApiResult<Json<EffectsFilteredResponse>> {
     let snapshot = server.app.snapshot();
     let formats_enabled = server
         .settings

@@ -8,7 +8,7 @@ use crate::index::loader::NonUniqueQueryIndex;
 use crate::index::UniquesIndex;
 
 use super::build::{load_single_format, load_single_format_from_text, BuiltFormatBitmaps};
-use super::schema::{FormatsManifestEntry, MANIFEST_FILE};
+use super::schema::{DeckFormatsFile, FormatsManifestEntry, FORMATS_CONFIG_FILE, MANIFEST_FILE};
 use super::source::{FormatsSource, HttpFormatsSource};
 
 #[derive(Debug, Clone)]
@@ -17,18 +17,20 @@ pub enum FormatLoadStatus {
         negated: bool,
         bitmap: RoaringBitmap,
         nonunique_bitmap: RoaringBitmap,
-        /// When `true` on an Include format (`negated == false`), non-unique prints stay
-        /// unfiltered and receive this format ID in `legalFormats`. Derived from optional
-        /// `FormatDefinition::allow_all_nonuniques`, defaulting to the legacy
-        /// `nonunique_bitmap.is_empty() && !bitmap.is_empty()` heuristic when omitted.
+        /// When `true` on an Include format (`negated == false`), non-unique prints are allowed by
+        /// default minus `nonunique_excluded` (forbidden sets, suspended/banned patterns, and
+        /// non-deckable card types). Derived from optional `FormatDefinition::allow_all_nonuniques`,
+        /// defaulting to `nonunique_bitmap.is_empty() && !bitmap.is_empty()`.
         allow_all_nonuniques: bool,
+        /// Excluded non-unique prints when `negated == false && allow_all_nonuniques == true`.
+        nonunique_excluded: RoaringBitmap,
     },
     Failed,
 }
 
 impl FormatLoadStatus {
-    /// True when an Include format (`negated == false`) leaves non-Unique cards unfiltered
-    /// (e.g. `frontier` via legacy unique-only heuristic or explicit `allow_all_nonuniques: true`).
+    /// True when an Include format (`negated == false`) allows non-Unique prints by default
+    /// (minus any `nonunique_excluded` sets/patterns/non-deckables; e.g. `frontier`).
     pub fn is_unique_only_include(&self) -> bool {
         matches!(
             self,
@@ -102,16 +104,24 @@ impl FormatIndex {
         }
     }
 
-    /// Apply format `id` in-place to a non-unique-branch result bitmap. Unique-only Include
-    /// formats (e.g. `frontier`) leave non-unique prints unfiltered.
+    /// Apply format `id` in-place to a non-unique-branch result bitmap. Include formats with
+    /// `allow_all_nonuniques == true` (e.g. `frontier`) subtract `nonunique_excluded` (forbidden
+    /// sets, suspended/banned patterns, non-deckables).
     pub fn apply_to_nonunique(&self, id: &str, bitmap: &mut RoaringBitmap) {
         let Some(loaded) = self.by_id.get(id) else {
             return;
         };
-        if loaded.status.is_unique_only_include() {
-            return;
-        }
         match &loaded.status {
+            FormatLoadStatus::Ready {
+                negated: false,
+                allow_all_nonuniques: true,
+                nonunique_excluded,
+                ..
+            } => {
+                if !nonunique_excluded.is_empty() {
+                    *bitmap -= nonunique_excluded;
+                }
+            }
             FormatLoadStatus::Ready {
                 negated: true,
                 nonunique_bitmap,
@@ -119,6 +129,7 @@ impl FormatIndex {
             } => *bitmap -= nonunique_bitmap,
             FormatLoadStatus::Ready {
                 negated: false,
+                allow_all_nonuniques: false,
                 nonunique_bitmap,
                 ..
             } => *bitmap &= nonunique_bitmap,
@@ -126,9 +137,15 @@ impl FormatIndex {
         }
     }
 
-    /// Legal format IDs for a unique card index, or `None` when no formats are configured.
+    fn has_ready_format(&self) -> bool {
+        self.by_id
+            .values()
+            .any(|f| matches!(f.status, FormatLoadStatus::Ready { .. }))
+    }
+
+    /// Legal format IDs for a unique card index, or `None` when no format loaded cleanly.
     pub fn unique_legal_formats(&self, card_index: u32) -> Option<Vec<String>> {
-        if self.by_id.is_empty() {
+        if !self.has_ready_format() {
             return None;
         }
         let mut out = Vec::new();
@@ -146,27 +163,35 @@ impl FormatIndex {
         Some(out)
     }
 
-    /// Legal format IDs for a non-unique print index, or `None` when no formats are configured.
+    /// Legal format IDs for a non-unique print index, or `None` when no format loaded cleanly.
     pub fn nonunique_legal_formats(&self, print_index: u32) -> Option<Vec<String>> {
-        if self.by_id.is_empty() {
+        if !self.has_ready_format() {
             return None;
         }
         let mut out = Vec::new();
         for (id, loaded) in &self.by_id {
-            if loaded.status.is_unique_only_include() {
-                out.push(id.clone());
-                continue;
-            }
-            if let FormatLoadStatus::Ready {
-                negated,
-                nonunique_bitmap,
-                ..
-            } = &loaded.status
-            {
-                let matches = nonunique_bitmap.contains(print_index);
-                if (*negated && !matches) || (!*negated && matches) {
-                    out.push(id.clone());
+            match &loaded.status {
+                FormatLoadStatus::Ready {
+                    negated: false,
+                    allow_all_nonuniques: true,
+                    nonunique_excluded,
+                    ..
+                } => {
+                    if !nonunique_excluded.contains(print_index) {
+                        out.push(id.clone());
+                    }
                 }
+                FormatLoadStatus::Ready {
+                    negated,
+                    nonunique_bitmap,
+                    ..
+                } => {
+                    let matches = nonunique_bitmap.contains(print_index);
+                    if (*negated && !matches) || (!*negated && matches) {
+                        out.push(id.clone());
+                    }
+                }
+                FormatLoadStatus::Failed => {}
             }
         }
         Some(out)
@@ -241,6 +266,11 @@ fn load_format_index_from_root(
         }
     };
 
+    let deck_formats: Option<DeckFormatsFile> = std::fs::read_to_string(root.join(FORMATS_CONFIG_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<DeckFormatsFile>(&text).ok());
+    let deck_formats_ref = deck_formats.as_ref();
+
     let results: Vec<LoadedEntryResult> = std::thread::scope(|s| {
         entries
             .iter()
@@ -250,7 +280,7 @@ fn load_format_index_from_root(
                 s.spawn(move || {
                     let outcome = super::schema::validate_relative_path(&entry.path).and_then(|()| {
                         let file_path = root.join(&entry.path);
-                        load_single_format(index, nonunique, &entry, &file_path)
+                        load_single_format(index, nonunique, &entry, &file_path, deck_formats_ref)
                             .map_err(|e| e.to_string())
                     });
                     LoadedEntryResult {
@@ -317,6 +347,12 @@ fn load_format_index_from_http(
         }
     };
 
+    let deck_formats: Option<DeckFormatsFile> =
+        fetch_text(&client, &http.file_url(FORMATS_CONFIG_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<DeckFormatsFile>(&text).ok());
+    let deck_formats_ref = deck_formats.as_ref();
+
     let results: Vec<LoadedEntryResult> = std::thread::scope(|s| {
         entries
             .iter()
@@ -327,8 +363,15 @@ fn load_format_index_from_http(
                 s.spawn(move || {
                     let outcome = super::schema::validate_relative_path(&entry.path).and_then(|()| {
                         fetch_text(&client, &url).and_then(|text| {
-                            load_single_format_from_text(index, nonunique, &entry, &text, &url)
-                                .map_err(|e| e.to_string())
+                            load_single_format_from_text(
+                                index,
+                                nonunique,
+                                &entry,
+                                &text,
+                                &url,
+                                deck_formats_ref,
+                            )
+                            .map_err(|e| e.to_string())
                         })
                     });
                     LoadedEntryResult {
@@ -380,6 +423,7 @@ fn merge_loaded_results(results: Vec<LoadedEntryResult>) -> FormatIndex {
                             bitmap: built.unique,
                             nonunique_bitmap: built.nonunique,
                             allow_all_nonuniques: built.allow_all_nonuniques,
+                            nonunique_excluded: built.nonunique_excluded,
                         },
                     },
                 );
@@ -630,6 +674,7 @@ mod tests {
                     bitmap: unique_bmp.clone(),
                     nonunique_bitmap: RoaringBitmap::new(),
                     allow_all_nonuniques: false,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -642,6 +687,7 @@ mod tests {
                     bitmap: unique_bmp,
                     nonunique_bitmap: mixed_nu_bmp,
                     allow_all_nonuniques: true,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -665,5 +711,19 @@ mod tests {
             formats.nonunique_legal_formats(1).unwrap(),
             vec!["open_nonuniques".to_string()]
         );
+    }
+
+    #[test]
+    fn all_failed_formats_omit_legal_formats() {
+        let mut formats = FormatIndex::empty();
+        formats.by_id.insert(
+            "broken".into(),
+            LoadedFormat {
+                id: "broken".into(),
+                status: FormatLoadStatus::Failed,
+            },
+        );
+        assert_eq!(formats.unique_legal_formats(0), None);
+        assert_eq!(formats.nonunique_legal_formats(0), None);
     }
 }

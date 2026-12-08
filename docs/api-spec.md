@@ -155,7 +155,7 @@ Each element of `cards[]` flattens an enriched **`CardV2`** object alongside `"k
 
 *(Note: Hero prints carry `null` for `mainCost`/`recallCost`/powers and include `"permanent": 2, "reserve": 2`; `legalFormats` is included whenever `[formats]` is enabled and at least one format loaded cleanly from `manifest.json` — omitted when `[formats]` is disabled or the manifest is empty / failed to load.)*
 
-*(Wire convention for `mainEffect` / `echoEffect`: **Unique** cards join multiple ability lines with double spaces `"  "` and keep raw bracketed keyword codes such as `[RESUPPLY]` from `idgd_catalog.json`; **non-Unique** prints join ability lines with newlines `"\n"` and expand `[KEYWORD]` tokens to localized unbracketed display text via `nonunique/keywords.json`, with suffix/parameter fallback for variants like `[TOUGH_PER_P_1]`. Consumers splitting ability lines across both branches should split on `/\r?\n|  /` and rely on `abilities[]` when structured per-line `idGd`s are needed.)*
+*(Wire convention for `mainEffect` / `echoEffect`: **Unique** cards join multiple ability lines with double spaces `"  "` and keep raw bracketed keyword codes such as `[RESUPPLY]` from `idgd_catalog.json`; **non-Unique** prints join ability lines with newlines `"\n"` and expand `[KEYWORD]` tokens to bracketed localized display text such as `[Fugace]` / `[Fleeting]` via `nonunique/keywords.json` — matching `CardApi` `EffectText.Render` and Angular `card-text.ts` bold rendering — with canonical-base target-locale fallback before `en_US` and suffix/parameter fallback for variants like `[TOUGH_PER_P_1]`. Consumers splitting ability lines across both branches should split on `/\r?\n|  /` and rely on `abilities[]` when structured per-line `idGd`s are needed.)*
 
 ### Variations
 
@@ -190,7 +190,7 @@ Exception: cards printed only with a `P` product have no `B` print, so their `P`
 | `mountainPower` | `mountain_power`, `mountain` | Numeric bucket sort (`0..=15`), `NULLS LAST`. |
 | `oceanPower` | `ocean_power`, `ocean` | Numeric bucket sort (`0..=15`), `NULLS LAST`. |
 | `setDate` | `set_date` | Chronological set release order, then faction, collector number, and reference. |
-| `collector` | — | Set display code, faction, collector number, set release rank, and reference. |
+| `collector` | — | Set display code, numeric collector sequence (including 5-segment promo/alt codes), set release rank, and reference. |
 | `reference` | `number` | Lexicographical reference order. |
 | `name` / `name:<locale>` | — | Normalized localized name (`en` / `en_US` default, `fr` / `fr_FR`, `de` / `de_DE`, `es` / `es_ES`, `it` / `it_IT`). |
 
@@ -211,8 +211,8 @@ Each format file uses **either** include mode **or** exclude mode:
 
 | Mode | JSON fields | Query effect |
 | --- | --- | --- |
-| Include | `included_refs` (Unique and/or non-Unique references), optional `allow_all_nonuniques` (`bool`) | `AND` with matching bitmap. When `allow_all_nonuniques` is `true`, non-Unique prints stay unfiltered and legal in `legalFormats` even if `included_refs` includes non-Unique refs. When `false`, non-Unique prints are strictly filtered to `included_refs` (so a Unique-only list excludes all non-Uniques). When omitted (v1 default), falls back to the legacy heuristic: non-Uniques stay unfiltered iff `nonunique_bitmap` is empty and `unique_bitmap` is non-empty (e.g. `frontier`). |
-| Exclude | `excluded_sets` (set codes), `excluded_refs` (card references) | `AND NOT` across **both** Unique and non-Unique branches (`allow_all_nonuniques` is rejected on Exclude formats). |
+| Include | `included_refs` (Unique and/or non-Unique references), optional `allow_all_nonuniques` (`bool`), optional `excluded_nonunique_sets` (`forbidden_sets`/`forbiddenSets`), `excluded_nonunique_refs`, `excluded_nonunique_patterns` (`suspended`/`suspended_nonuniques`), `exclude_non_deckable_types` (`bool`, default `true` when `allow_all_nonuniques` is active) | `AND` with matching bitmap. When `allow_all_nonuniques` is `true` (or omitted with a Unique-only `included_refs` list, e.g. `frontier`), non-Unique prints are allowed by default minus `excluded_nonunique_*` and non-deckable types (`TOKEN*`/`FOILER`; legal `HERO`s in allowed sets stay legal). If a sibling `formats.json` exists alongside `manifest.json` and the format JSON omits explicit `excluded_nonunique_*`, matching `forbiddenSets`/`banned`/`suspended` rules are applied automatically. When `allow_all_nonuniques` is `false`, non-Unique prints are strictly filtered to `included_refs`. |
+| Exclude | `excluded_sets` (set codes), `excluded_refs` (card references) | `AND NOT` across **both** Unique and non-Unique branches (`allow_all_nonuniques` and `excluded_nonunique_*` are rejected on Exclude formats). |
 
 Errors: `400` for unknown format ID or when `[formats]` is disabled; `500` if a known format failed to load.
 
@@ -474,9 +474,9 @@ Each item in `triggers`, `conditions`, and `output` includes `idGd`, `text`, `is
 
 ---
 
-## `GET /api/v2/effects/filtered`
+## `GET` / `POST /api/v2/effects/filtered`
 
-Per-combobox autocomplete narrowing. Given the full active filter state (`/api/v2/search` or `/api/v2/cards` parameters, **including the group being edited**) plus `editing=<part>:<slot>`, returns the canonical `idGd`s for that box that co-occur on the same ability line and yield `>= 1` matching card.
+Per-combobox autocomplete narrowing (`POST` reads `application/x-www-form-urlencoded` body under `cards.max_post_payload_bytes`, matching `/api/v2/search`). Given the full active filter state (`/api/v2/search` or `/api/v2/cards` parameters, **including the group being edited**) plus `editing=<part>:<slot>`, returns the canonical `idGd`s for that box that co-occur on the same ability line and yield `>= 1` matching card.
 
 | Parameter | Type / Encoding | Example | Meaning |
 | --- | --- | --- | --- |

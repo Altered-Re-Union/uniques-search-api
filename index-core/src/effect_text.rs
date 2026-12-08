@@ -53,6 +53,16 @@ impl TranslationText for LocaleText {
     }
 }
 
+/// True when `text` starts with a Rules 5.0 support trigger symbol (`{D}` Discard from Reserve
+/// or `{I}` Passive/Reaction Support, optionally wrapped in `#...#` gold markup).
+pub fn starts_with_support_symbol(text: &str) -> bool {
+    let s = text.trim_start();
+    s.starts_with("{D}")
+        || s.starts_with("#{D}")
+        || s.starts_with("{I}")
+        || s.starts_with("#{I}")
+}
+
 /// True when the `en_US` translation (or the first available locale when `en_US` is absent) is a
 /// pure parenthetical rules-reminder fragment.
 pub fn is_pure_reminder_translations<T: TranslationText>(
@@ -179,14 +189,71 @@ pub fn resolve_keyword_translations<'a>(
     None
 }
 
-/// Replace `[KEYWORD]` / `$[KEYWORD]` markers in `text` with their localized display text from
-/// `keywords` (falling back to `en_US`, canonical/trailing-digit keyword fallback for suffixed
-/// variants absent from `Keywords.csv`, dropping invisible `[BB]` / `$[BB]`, and preserving
-/// unknown tokens).
-pub fn expand_keyword_tokens(
+fn lookup_nonempty<'a>(
+    keywords: &'a BTreeMap<String, BTreeMap<String, String>>,
+    key: &str,
+    locale: &str,
+) -> Option<&'a str> {
+    keywords
+        .get(key)
+        .and_then(|by_loc| by_loc.get(locale))
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_keyword_display_for_locale<'a>(
+    key: &str,
+    norm: &str,
+    locale: &str,
+    keywords: &'a BTreeMap<String, BTreeMap<String, String>>,
+) -> Option<(&'a str, Option<String>)> {
+    if let Some(disp) = lookup_nonempty(keywords, key, locale)
+        .or_else(|| lookup_nonempty(keywords, norm, locale))
+    {
+        return Some((disp, None));
+    }
+    let canon = canonical_keyword(norm)?;
+    if let Some(param) = trailing_keyword_param(norm) {
+        let with_param = format!("{canon}_{param}");
+        if let Some(disp) = lookup_nonempty(keywords, &with_param, locale) {
+            return Some((disp, None));
+        }
+        if let Some(disp) = lookup_nonempty(keywords, &canon, locale) {
+            return Some((disp, Some(param.to_string())));
+        }
+    } else if canon != norm {
+        if let Some(disp) = lookup_nonempty(keywords, &canon, locale) {
+            return Some((disp, None));
+        }
+    }
+    None
+}
+
+/// Resolve a keyword display string for `locale`, falling back from exact key to canonical base
+/// (`{canon}_{param}` / `{canon}`) **in `locale`** before falling back to `en_US`.
+pub fn resolve_keyword_display<'a>(
+    key: &str,
+    locale: &str,
+    keywords: &'a BTreeMap<String, BTreeMap<String, String>>,
+) -> Option<(&'a str, Option<String>)> {
+    let norm = key.trim().replace(' ', "_").to_ascii_uppercase();
+    if norm.is_empty() || norm == "BB" {
+        return None;
+    }
+    if let Some(found) = resolve_keyword_display_for_locale(key, &norm, locale, keywords) {
+        return Some(found);
+    }
+    if locale != "en_US" {
+        return resolve_keyword_display_for_locale(key, &norm, "en_US", keywords);
+    }
+    None
+}
+
+fn expand_keyword_tokens_inner(
     text: &str,
     locale: &str,
     keywords: &BTreeMap<String, BTreeMap<String, String>>,
+    wrap_brackets: bool,
 ) -> String {
     if !text.contains('[') {
         return text.to_string();
@@ -205,20 +272,16 @@ pub fn expand_keyword_tokens(
             let clean_prefix = prefix.strip_suffix('$').unwrap_or(prefix);
             out.push_str(clean_prefix);
             let norm = key.trim().replace(' ', "_");
-            if let Some((by_loc, append_param)) = resolve_keyword_translations(key, keywords) {
-                if let Some(disp) = by_loc
-                    .get(locale)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| by_loc.get("en_US").filter(|s| !s.is_empty()))
-                {
-                    out.push_str(disp);
-                    if let Some(param) = append_param {
-                        out.push(' ');
-                        out.push_str(&param);
-                    }
-                } else if norm != "BB" {
+            if let Some((disp, append_param)) = resolve_keyword_display(key, locale, keywords) {
+                if wrap_brackets {
                     out.push('[');
-                    out.push_str(key);
+                }
+                out.push_str(disp);
+                if let Some(param) = append_param {
+                    out.push(' ');
+                    out.push_str(&param);
+                }
+                if wrap_brackets {
                     out.push(']');
                 }
             } else if norm != "BB" {
@@ -236,6 +299,28 @@ pub fn expand_keyword_tokens(
     }
     out.push_str(rest);
     out
+}
+
+/// Replace `[KEYWORD]` / `$[KEYWORD]` markers in `text` with their plain localized display text
+/// from `keywords` (trying exact and canonical base in `locale` before falling back to `en_US`,
+/// dropping invisible `[BB]` / `$[BB]`, and preserving unknown tokens). Used for search indexing.
+pub fn expand_keyword_tokens(
+    text: &str,
+    locale: &str,
+    keywords: &BTreeMap<String, BTreeMap<String, String>>,
+) -> String {
+    expand_keyword_tokens_inner(text, locale, keywords, false)
+}
+
+/// Same as [`expand_keyword_tokens`], but keeps brackets around resolved localized keyword names
+/// (`[FLEETING]` -> `[Fugace]`, matching `CardApi` `EffectText.Render` and Angular `card-text.ts`
+/// bolding). Used for user-facing card effect text (`mainEffect` / `echoEffect`).
+pub fn expand_keyword_tokens_bracketed(
+    text: &str,
+    locale: &str,
+    keywords: &BTreeMap<String, BTreeMap<String, String>>,
+) -> String {
+    expand_keyword_tokens_inner(text, locale, keywords, true)
 }
 
 /// True when an effect fragment string represents the empty sentinel (`"[]"`).
@@ -488,5 +573,52 @@ mod tests {
             expand_keyword_tokens("[TOUGH_PER_P_1] et [DEFENDER_TKN_P].", "fr_FR", &kw),
             "Coriace 1 et Défenseur."
         );
+    }
+
+    #[test]
+    fn expand_keyword_falls_back_to_canonical_in_target_locale_before_en_us_and_brackets() {
+        let mut kw = BTreeMap::new();
+        kw.insert(
+            "GIGANTIC".to_string(),
+            BTreeMap::from([
+                ("en_US".to_string(), "Gigantic".to_string()),
+                ("fr_FR".to_string(), "Gigantesque".to_string()),
+            ]),
+        );
+        // Variant exists in Keywords.csv with en_US only (missing fr_FR).
+        kw.insert(
+            "GIGANTIC_CHA_P".to_string(),
+            BTreeMap::from([("en_US".to_string(), "Gigantic".to_string())]),
+        );
+        kw.insert(
+            "FLEETING".to_string(),
+            BTreeMap::from([
+                ("en_US".to_string(), "Fleeting".to_string()),
+                ("fr_FR".to_string(), "Fugace".to_string()),
+            ]),
+        );
+
+        assert_eq!(
+            expand_keyword_tokens("Les Compagnons sont [GIGANTIC_CHA_P].", "fr_FR", &kw),
+            "Les Compagnons sont Gigantesque."
+        );
+        assert_eq!(
+            expand_keyword_tokens_bracketed(
+                "Les Compagnons sont $[GIGANTIC_CHA_P] et [FLEETING].$[BB]",
+                "fr_FR",
+                &kw,
+            ),
+            "Les Compagnons sont [Gigantesque] et [Fugace]."
+        );
+    }
+
+    #[test]
+    fn starts_with_support_symbol_recognizes_d_and_i_triggers() {
+        assert!(starts_with_support_symbol("{D} Discard me."));
+        assert!(starts_with_support_symbol("  #{D}# Discard me."));
+        assert!(starts_with_support_symbol("{I} When you play a Spell —"));
+        assert!(starts_with_support_symbol("#{I}# Passive support"));
+        assert!(!starts_with_support_symbol("{J} When I enter play —"));
+        assert!(!starts_with_support_symbol("Draw a card."));
     }
 }
