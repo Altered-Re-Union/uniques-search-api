@@ -10,7 +10,26 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  test:
+    name: Rust 1.86 workspace tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      # Matches Dockerfile's rust:1.86-bookworm MSRV pin.
+      - uses: dtolnay/rust-toolchain@1.86.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cargo test (warnings denied)
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: cargo test --workspace --locked
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read

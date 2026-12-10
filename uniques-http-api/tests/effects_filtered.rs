@@ -101,11 +101,12 @@ fn build_fixture() -> PathBuf {
     )
     .unwrap();
 
-    // cards.bin must be total_bit_span * 32 bytes with non-zero bytes for populated slots
+    // cards.bin must be total_bit_span * RECORD_SIZE bytes with non-zero bytes for populated slots
     // so `build_present_cards` treats all 4 cards as indexed (byte 0 = faction_code 1 = AX).
-    let mut cards_bin = vec![0u8; 4 * 32];
+    let rec = index_core::compact::RECORD_SIZE;
+    let mut cards_bin = vec![0u8; 4 * rec];
     for card_idx in 0..4 {
-        cards_bin[card_idx * 32] = 1;
+        cards_bin[card_idx * rec] = 1;
     }
     fs::write(dir.join("cards.bin"), cards_bin).unwrap();
 
@@ -262,4 +263,49 @@ async fn artist_filters_effect_suggestions() {
     let (status, body) = call(test_server(), "artist%5B%5D=Nobody&editing=trigger:0").await;
     assert_eq!(status, 200);
     assert!(ids(&body).is_empty());
+}
+
+#[tokio::test]
+async fn effect_mode_or_does_not_restrict_sibling_main_slot_while_keeping_support() {
+    // Under effectMode=or, slot 0 (T1) must NOT narrow reachable triggers for slot 1 -> both T1 & T7.
+    let (status, body) = call(
+        test_server(),
+        "effect%5B0%5D%5Bt%5D=1&effectMode=or&editing=trigger:1",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(ids(&body), vec![1, 7]);
+
+    // Support remains AND'd with main slots: only card 2 has Ec O3 (with main trigger T7).
+    let (status, body) = call(
+        test_server(),
+        "effect%5B0%5D%5Bt%5D=1&support%5Bo%5D=3&effectMode=or&editing=trigger:1",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(ids(&body), vec![7]);
+}
+
+#[tokio::test]
+async fn post_effects_filtered_matches_get_effects_filtered() {
+    let server = test_server();
+    let query = "effect%5B0%5D%5Bt%5D=1&editing=output:0";
+    let (get_status, get_body) = call(server.clone(), query).await;
+    assert_eq!(get_status, 200);
+
+    let post_resp = app(server)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/effects/filtered")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(query))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let bytes = post_resp.into_body().collect().await.unwrap().to_bytes();
+    let post_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(post_body, get_body);
 }

@@ -1,5 +1,3 @@
-#![cfg(test)]
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -78,6 +76,7 @@ pub(crate) fn test_state() -> AppState {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: true,
                 is_echo: false,
@@ -93,6 +92,7 @@ pub(crate) fn test_state() -> AppState {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: true,
                 is_echo: false,
@@ -108,6 +108,7 @@ pub(crate) fn test_state() -> AppState {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: false,
                 is_echo: true,
@@ -123,6 +124,7 @@ pub(crate) fn test_state() -> AppState {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: true,
                 is_echo: false,
@@ -138,6 +140,7 @@ pub(crate) fn test_state() -> AppState {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: true,
                 is_echo: false,
@@ -153,6 +156,7 @@ pub(crate) fn test_state() -> AppState {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: true,
                 is_echo: false,
@@ -195,7 +199,7 @@ pub(crate) fn test_state() -> AppState {
         mountain_power: 0,
         ocean_power: 0,
         forest_power: 0,
-        main_effect: [[24, 191, 90], [0, 0, 0], [0, 0, 0]],
+        main_effect: [[24, 191, 90], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
         echo_effect: [24, 0, 42],
     });
     for &idx in &[2u32, 5] {
@@ -245,13 +249,24 @@ pub(crate) fn test_state() -> AppState {
     let no_effect_bitmap =
         build_no_effect_bitmap(&present_cards, &cards, &BTreeMap::new(), &id_gd_per_line);
 
+    let idgd_by_id = idgd_catalog
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.id_gd, idx))
+        .collect();
+
     let index = UniquesIndex {
         index_dir: "C:\\tmp\\index".into(),
         catalog,
         manifest,
         idgd_catalog,
+        idgd_by_id,
         id_gd_aliases,
         effects_body,
+        effect_keys_by_locale: std::collections::BTreeMap::new(),
+        effect_expanded_by_id_locale: std::collections::BTreeMap::new(),
+        keyword_bitmaps: BTreeMap::new(),
         artist_credits: Default::default(),
         stats_summary,
         factions_summary,
@@ -356,8 +371,12 @@ pub(crate) fn test_state_with_sets() -> AppState {
             set: "ALL_SETS".to_string(),
             entries: vec![],
         },
+        idgd_by_id: Default::default(),
         id_gd_aliases: IdGdAliasMap::default(),
         effects_body: Arc::new(Bytes::from_static(b"{}")),
+        effect_keys_by_locale: std::collections::BTreeMap::new(),
+        effect_expanded_by_id_locale: std::collections::BTreeMap::new(),
+        keyword_bitmaps: BTreeMap::new(),
         artist_credits: Default::default(),
         stats_summary: StatsSummary {
             version: 1,

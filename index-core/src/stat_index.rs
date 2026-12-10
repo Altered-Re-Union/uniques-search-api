@@ -1,7 +1,7 @@
 use crate::compact::CompactCardFields;
-use anyhow::{Context, Result};
+use crate::roar_io::write_roar_if_nonempty;
+use anyhow::Result;
 use roaring::RoaringBitmap;
-use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -93,31 +93,19 @@ pub struct StatIndex {
 }
 
 impl StatIndex {
-    /// Write non-empty value bitmaps under `stats/<field>/{value:02}.roar`.
+    /// Write non-empty value bitmaps under `stats/<field>/{value:02}.roar`, removing any stale
+    /// `.roar` files whose value bucket became empty on an in-place rebuild.
     pub fn write_dir(&self, stats_root: &Path) -> Result<()> {
         fs::create_dir_all(stats_root)?;
+        let empty = RoaringBitmap::new();
         for field in StatField::ALL {
-            let Some(buckets) = self.buckets.get(&field) else {
-                continue;
-            };
             let field_dir = stats_root.join(field.dir_name());
             fs::create_dir_all(&field_dir)?;
-            for (value, bitmap) in buckets.iter().enumerate() {
-                if bitmap.is_empty() {
-                    continue;
-                }
+            let buckets = self.buckets.get(&field);
+            for value in 0..VALUE_BUCKETS {
+                let bitmap = buckets.map(|b| &b[value]).unwrap_or(&empty);
                 let path = field_dir.join(format!("{value:02}.roar"));
-                let mut bytes = Vec::new();
-                bitmap
-                    .serialize_into(&mut bytes)
-                    .with_context(|| {
-                        format!(
-                            "serialize {} value {}",
-                            field.element_reference(),
-                            value
-                        )
-                    })?;
-                fs::write(&path, bytes)?;
+                write_roar_if_nonempty(&path, bitmap)?;
             }
         }
         Ok(())
@@ -162,21 +150,7 @@ impl StatIndex {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct StatsSummary {
-    pub version: u32,
-    pub set: String,
-    pub total_cards_indexed: u32,
-    pub fields: Vec<StatFieldSummary>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct StatFieldSummary {
-    pub field: String,
-    pub element_reference: String,
-    pub counts: BTreeMap<u8, u64>,
-    pub bitmap_dir: String,
-}
+pub use crate::schema::{StatFieldSummary, StatsSummary};
 
 fn empty_buckets() -> [RoaringBitmap; VALUE_BUCKETS] {
     std::array::from_fn(|_| RoaringBitmap::new())

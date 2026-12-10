@@ -16,7 +16,7 @@ export default function App() {
   const [locale, setLocale] = useState<CardLocale>(DEFAULT_CARD_LOCALE);
   const query = useCardsQuery(filters);
   const effects = useEffectsCatalog();
-  const effectsApiUrl = `${getApiBaseUrl()}/api/v2/effects`;
+  const effectsApiUrl = `${getApiBaseUrl()}/api/v2/effects?kind=unique`;
 
   const clearFilters = () => {
     setFilters(DEFAULT_FILTER_STATE);
@@ -47,7 +47,7 @@ export default function App() {
               className="text-sm inline-block flex flex-col group text-slate-50 hover:text-slate-600 hover:underline"
             >
               <h2>Show effects Catalog</h2>
-              <code className="text-inherit text-sm text-sky-300 group-hover:text-slate-600">GET /api/v2/effects</code>
+              <code className="text-inherit text-sm text-sky-300 group-hover:text-slate-600">GET /api/v2/effects?kind=unique</code>
             </a>
             <label className="flex items-center gap-2 text-sm text-slate-300">
             <span className="text-slate-400">Locale</span>

@@ -12,20 +12,16 @@ use crate::progress::{BuildProgress, DiscoveryProgress, WriteProgress};
 use crate::stat_index::{StatIndex, StatIndexBuilder};
 use crate::status_index::StatusFlagsBuilder;
 use anyhow::Result;
+use crate::schema::IndexManifest;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize)]
 pub struct Manifest {
-    pub version: u32,
-    pub set: String,
+    #[serde(flatten)]
+    pub manifest: IndexManifest,
     pub root: String,
-    pub built_at_secs: u64,
-    pub card_count: u32,
-    pub id_gd_count: usize,
-    pub total_bit_span: u32,
-    pub family_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_limit: Option<usize>,
 }
@@ -127,7 +123,7 @@ pub fn build(
             &mut per_line_bitmaps,
             &mut idgd_catalog_builder,
             &mut compact_cards,
-        );
+        )?;
     }
 
     let write_progress = WriteProgress::start();
@@ -135,7 +131,7 @@ pub fn build(
 
     match profile.as_mut() {
         Some(p) => {
-            let (_, ns) = BuildProfile::time(|| {
+            let (result, ns) = BuildProfile::time(|| {
                 write_index_outputs(
                     set,
                     dataset_root,
@@ -151,6 +147,7 @@ pub fn build(
                     status,
                 )
             });
+            result?;
             p.write_ns = ns;
             p.cards_indexed = catalog.total_cards_indexed();
         }
@@ -192,9 +189,9 @@ pub fn build(
 
 /// Build a unique-card index from a [`CardsDataSet`] checkout instead of Equinox JSON.
 ///
-/// Per [`cli-indexer/plans/15-cardsdata-csv-ingestion.md`], `cardsdata_root` is a `CardsData`
-/// checkout (`data/csv/...` under it), not the `json/<SET>/...` layout `build()` expects. This
-/// reuses `apply_card_index` / `write_index_outputs` unchanged — only card *loading* differs.
+/// `cardsdata_root` is a `CardsData` checkout (`data/csv/...` under it), not the `json/<SET>/...`
+/// layout `build()` expects. This reuses `apply_card_index` / `write_index_outputs` unchanged —
+/// only card *loading* differs.
 ///
 /// `options.profile` has no effect yet: per-file read/parse timings don't apply to CSV ingestion
 /// (the whole dataset is parsed up front by `CardsDataSet::load`, not per card).
@@ -245,7 +242,7 @@ pub fn build_from_cardsdata(
             &mut stat_index,
             &mut faction_index,
             &mut status,
-        );
+        )?;
         progress.inc();
     }
 
@@ -260,7 +257,7 @@ pub fn build_from_cardsdata(
             &mut per_line_bitmaps,
             &mut idgd_catalog_builder,
             &mut compact_cards,
-        );
+        )?;
     }
 
     let write_progress = WriteProgress::start();
@@ -283,9 +280,8 @@ pub fn build_from_cardsdata(
 
     write_progress.finish();
 
-    // Global (not per-set) family catalog, written alongside this set's own files — see
-    // cli-indexer/plans/23-family-catalog.md. Idempotent with build-nonunique's own write of the
-    // same content to the same path.
+    // Global (not per-set) family catalog, written alongside this set's own files. Idempotent
+    // with build-nonunique's own write of the same content to the same path.
     crate::family_catalog::build_family_catalog(cardsdata_root)?
         .save(&set_out.join("families.json"))?;
     // Same for the artist credit -> searchable names mapping (`artist_credits.json`).
@@ -324,7 +320,7 @@ fn index_one_card(
     )?;
     let card_index = catalog_builder.on_card(&file.parsed, &card)?;
 
-    let mut process = || {
+    let mut process = || -> Result<()> {
         apply_card_index(
             card_index,
             &card,
@@ -335,17 +331,18 @@ fn index_one_card(
             stat_index,
             faction_index,
             status,
-        );
+        )
     };
 
     let process_ns = if measure_phases || profile.is_some() {
-        let ((), ns) = BuildProfile::time(&mut process);
-        if let Some(p) = profile.as_deref_mut() {
+        let (res, ns) = BuildProfile::time(&mut process);
+        res?;
+        if let Some(p) = profile.as_mut() {
             p.process_ns += ns;
         }
         ns
     } else {
-        process();
+        process()?;
         0
     };
 
@@ -370,7 +367,7 @@ fn apply_card_index(
     stat_index: &mut StatIndexBuilder,
     faction_index: &mut FactionIndexBuilder,
     status: &mut StatusFlagsBuilder,
-) {
+) -> Result<()> {
     status.insert(card_index, card);
 
     let occurrences = effects_from_card(card);
@@ -378,7 +375,7 @@ fn apply_card_index(
         idgd_catalog_builder.record_first(occ);
         bitmaps.insert(occ.id_gd, card_index);
     }
-    let compact = compact_fields_from_card(card);
+    let compact = compact_fields_from_card(card)?;
 
     for (line, id_gd) in id_gds_per_effect_line(card) {
         per_line_bitmaps.insert(id_gd, line, card_index);
@@ -388,6 +385,7 @@ fn apply_card_index(
     stat_index.insert(card_index, &compact);
     faction_index.insert(card_index, &compact);
     compact_cards.push((card_index, compact));
+    Ok(())
 }
 
 fn write_index_outputs(
@@ -407,6 +405,7 @@ fn write_index_outputs(
     let id_gd_dir = set_out.join("id_gd");
     fs_create_dir_all(set_out)?;
     catalog.save(&set_out.join("catalog.json"))?;
+    crate::roar_io::remove_roar_files_in_dir(&id_gd_dir)?;
     let bitmap_bytes = bitmaps.write_dir(&id_gd_dir)?;
     let per_line_bitmap_bytes = per_line_bitmaps.write_dir(&id_gd_dir)?;
     let idgd_catalog = idgd_catalog_builder.build(
@@ -438,18 +437,21 @@ fn write_index_outputs(
         .unwrap_or(0);
 
     let manifest = Manifest {
-        version: 1,
-        set: set.to_string(),
+        manifest: IndexManifest {
+            version: 1,
+            set: set.to_string(),
+            kind: None,
+            built_at_secs,
+            card_count: catalog.total_cards_indexed(),
+            id_gd_count: bitmaps.len() as u64,
+            total_bit_span: catalog.total_bit_span,
+            family_count: catalog.families.len() as u64,
+        },
         root: dataset_root
             .canonicalize()
             .unwrap_or_else(|_| dataset_root.to_path_buf())
             .display()
             .to_string(),
-        built_at_secs,
-        card_count: catalog.total_cards_indexed(),
-        id_gd_count: bitmaps.len(),
-        total_bit_span: catalog.total_bit_span,
-        family_count: catalog.families.len(),
         file_limit: limit,
     };
     let manifest_text = serde_json::to_string_pretty(&manifest)?;

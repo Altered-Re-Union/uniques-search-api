@@ -14,17 +14,25 @@ pub enum EffectLine {
     M1,
     M2,
     M3,
+    M4,
     Ec,
 }
 
 impl EffectLine {
-    pub const ALL: [EffectLine; 4] = [EffectLine::M1, EffectLine::M2, EffectLine::M3, EffectLine::Ec];
+    pub const ALL: [EffectLine; 5] = [
+        EffectLine::M1,
+        EffectLine::M2,
+        EffectLine::M3,
+        EffectLine::M4,
+        EffectLine::Ec,
+    ];
 
     pub fn suffix(self) -> &'static str {
         match self {
             EffectLine::M1 => "m1",
             EffectLine::M2 => "m2",
             EffectLine::M3 => "m3",
+            EffectLine::M4 => "m4",
             EffectLine::Ec => "ec",
         }
     }
@@ -50,6 +58,10 @@ impl BitmapStore {
 
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &RoaringBitmap)> {

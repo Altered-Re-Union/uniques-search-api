@@ -150,7 +150,7 @@ pub fn query_id_gds(
         let f = view.forest_power();
 
         let mut main_parts = Vec::new();
-        for g in 0..3 {
+        for g in 0..crate::compact::MAIN_EFFECT_COUNT {
             let [t, c, e] = view.main_effect_group(g);
             if t == 0 && c == 0 && e == 0 {
                 continue;
@@ -625,7 +625,7 @@ fn effect_card_from_view(
 ) -> Result<EffectCard> {
     let mut effect_lines = Vec::new();
 
-    for g in 0..3 {
+    for g in 0..crate::compact::MAIN_EFFECT_COUNT {
         let [t, c, e] = view.main_effect_group(g);
         if let Some(line) = build_effect_line(t, c, e, text_by_id) {
             effect_lines.push(line);
@@ -724,6 +724,7 @@ mod tests {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: true,
                 is_echo: false,
@@ -770,6 +771,7 @@ mod tests {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: true,
                 is_echo: false,

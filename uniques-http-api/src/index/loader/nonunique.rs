@@ -9,11 +9,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use index_core::artist_credits::{normalize_wanted_artists, ArtistCredits};
 use index_core::family_catalog::FamilyCatalogEntry;
 use index_core::nonunique::{
-    CompactNonUniqueFields, CompactNonUniqueView, NonUniqueCatalog, NonUniquePrintMeta,
+    CompactNonUniqueFields, CompactNonUniqueView, NonUniqueCatalog, NonUniqueIdGdCatalog,
+    NonUniqueIdGdEntry, NonUniqueManifest, NonUniquePrintMeta, RECORD_SIZE,
 };
 use roaring::RoaringBitmap;
 
@@ -37,6 +38,8 @@ pub struct NonUniqueCostRelationBitmaps {
     pub main_higher: RoaringBitmap,
     pub recall_higher: RoaringBitmap,
 }
+
+pub type NonUniqueEffectLine = index_core::nonunique::NonUniqueLineKey;
 
 #[derive(Debug, Clone, Default)]
 pub struct NonUniqueSortIndex {
@@ -92,9 +95,64 @@ pub struct NonUniqueQueryIndex {
     /// Printed artist credit -> searchable names, shared with the unique index (see
     /// `bind_artist_credits`).
     pub artist_credits: Arc<ArtistCredits>,
+    /// Positive `idGd` fragments referenced by non-unique prints (`nonunique/idgd_catalog.json`).
+    pub idgd_catalog: Vec<NonUniqueIdGdEntry>,
+    pub idgd_by_id: BTreeMap<u32, usize>,
+    pub id_gd_whole: BTreeMap<u32, RoaringBitmap>,
+    pub id_gd_per_line: BTreeMap<(u32, NonUniqueEffectLine), RoaringBitmap>,
+    /// Highest 1-based main effect line number seen across non-unique prints (at least 3).
+    pub max_main_lines: u8,
+    /// Unix epoch timestamp from `nonunique/manifest.json` (`0` when absent on legacy builds).
+    pub built_at_secs: u64,
+    /// Localized subtype names (`nonunique/subtypes.json`: `subtype_ref -> locale -> text`).
+    pub subtypes_i18n: BTreeMap<String, BTreeMap<String, String>>,
+    /// Localized keyword display texts (`nonunique/keywords.json`: `keyword_ref -> locale -> text`).
+    pub keywords_i18n: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl NonUniqueQueryIndex {
+    #[cfg(test)]
+    pub fn minimal_for_test(catalog: NonUniqueCatalog) -> Self {
+        Self {
+            catalog,
+            cards: Vec::new(),
+            faction: Default::default(),
+            rarity: Default::default(),
+            product: Default::default(),
+            serialized: None,
+            stats: Default::default(),
+            stat_missing: Default::default(),
+            set: Default::default(),
+            card_type: Default::default(),
+            subtype: Default::default(),
+            keywords: Default::default(),
+            has_no_effect: RoaringBitmap::new(),
+            standard_variation_overrides: RoaringBitmap::new(),
+            cost_relations: Default::default(),
+            family: Default::default(),
+            banned: RoaringBitmap::new(),
+            errated: RoaringBitmap::new(),
+            suspended: RoaringBitmap::new(),
+            prints: Vec::new(),
+            card_types_i18n: Default::default(),
+            ref_lookup: Default::default(),
+            collector_lookup: Default::default(),
+            effect_search_keys: Vec::new(),
+            normalized_names: Vec::new(),
+            name_search_keys: Vec::new(),
+            sort_index: Default::default(),
+            artist_credits: Default::default(),
+            idgd_catalog: Vec::new(),
+            idgd_by_id: Default::default(),
+            id_gd_whole: Default::default(),
+            id_gd_per_line: Default::default(),
+            max_main_lines: 3,
+            built_at_secs: 0,
+            subtypes_i18n: Default::default(),
+            keywords_i18n: Default::default(),
+        }
+    }
+
     pub fn fields_for(&self, print_index: u32) -> Option<CompactNonUniqueFields> {
         CompactNonUniqueView::from_data(&self.cards, print_index).map(|v| v.fields())
     }
@@ -122,14 +180,26 @@ impl NonUniqueQueryIndex {
         out
     }
 
-    /// Prints of the `alt-art` variation: product `A`, minus the `standard` exceptions.
+    /// Prints of the `alt-art` variation: product `A`, minus the `standard` exceptions and
+    /// serialized prints.
     pub fn variation_alt_art(&self) -> RoaringBitmap {
-        self.product.get("A").cloned().unwrap_or_default() - &self.standard_variation_overrides
+        let mut out =
+            self.product.get("A").cloned().unwrap_or_default() - &self.standard_variation_overrides;
+        if let Some(serialized) = &self.serialized {
+            out -= serialized;
+        }
+        out
     }
 
-    /// Prints of the `promo` variation: product `P`, minus the `standard` exceptions.
+    /// Prints of the `promo` variation: product `P`, minus the `standard` exceptions and
+    /// serialized prints (collector-booster serialized cards carry `product == "P"`).
     pub fn variation_promo(&self) -> RoaringBitmap {
-        self.product.get("P").cloned().unwrap_or_default() - &self.standard_variation_overrides
+        let mut out =
+            self.product.get("P").cloned().unwrap_or_default() - &self.standard_variation_overrides;
+        if let Some(serialized) = &self.serialized {
+            out -= serialized;
+        }
+        out
     }
 
     /// Prints matching one of `artists` (case-insensitive, trimmed): one of the searchable names
@@ -262,10 +332,61 @@ impl NonUniqueQueryIndex {
         ref_matches || col_matches
     }
 
-    fn all_prints(&self) -> RoaringBitmap {
+    pub fn all_prints(&self) -> RoaringBitmap {
         let mut out = RoaringBitmap::new();
         out.insert_range(0..self.total());
         out
+    }
+
+    /// Derive distinct card types per raw non-unique `idGd` directly from loaded bitmaps so
+    /// prebuilt indexes without persisted `card_types` still report exact card types.
+    pub fn derive_card_types_by_idgd(&self) -> BTreeMap<u32, Vec<String>> {
+        let mut nu_card_types = BTreeMap::new();
+        if self.card_type.is_empty() {
+            return nu_card_types;
+        }
+        for (&raw_id, id_bmp) in &self.id_gd_whole {
+            let types: Vec<String> = self
+                .card_type
+                .iter()
+                .filter(|(_, ct_bmp)| !id_bmp.is_disjoint(ct_bmp))
+                .map(|(ct, _)| ct.clone())
+                .collect();
+            if !types.is_empty() {
+                nu_card_types.insert(raw_id, types);
+            }
+        }
+        nu_card_types
+    }
+
+    /// Resolve a set reference or display code (`CORE`, `BTG`, etc.) to a bitmap of prints.
+    pub fn set_bitmap_for_code(&self, code: &str) -> RoaringBitmap {
+        let upper = code.to_ascii_uppercase();
+        if let Some(bmp) = self.set.get(code).or_else(|| self.set.get(upper.as_str())) {
+            return bmp.clone();
+        }
+        let mut combined = RoaringBitmap::new();
+        let mut matched_set_bitmap = false;
+        for set_ref in index_core::set_code::references_for_display_code(&upper) {
+            if let Some(bmp) = self.set.get(set_ref) {
+                combined |= bmp;
+                matched_set_bitmap = true;
+            }
+        }
+        if !matched_set_bitmap {
+            // Fallback scan of print metadata when display code aliases are outside KNOWN_SETS.
+            for (idx, meta) in self.prints.iter().enumerate() {
+                if meta.set.eq_ignore_ascii_case(&upper)
+                    || meta
+                        .set_code
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&upper))
+                {
+                    combined.insert(idx as u32);
+                }
+            }
+        }
+        combined
     }
 
     fn bitmap_where(&self, mut pred: impl FnMut(usize) -> bool) -> RoaringBitmap {
@@ -284,7 +405,21 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
         return Ok(None);
     }
     let catalog: NonUniqueCatalog = read_json(storage, "nonunique/catalog.json")?;
-    let cards = storage.read_bytes("nonunique/cards.bin")?;
+    let built_at_secs = if storage.has_file("nonunique/manifest.json") {
+        let manifest: NonUniqueManifest = read_json(storage, "nonunique/manifest.json")?;
+        manifest.built_at_secs
+    } else {
+        0
+    };
+    let cards = storage.take_bytes("nonunique/cards.bin")?;
+    let expected_cards_len = catalog.total_cards() as u64 * RECORD_SIZE as u64;
+    if cards.len() as u64 != expected_cards_len {
+        bail!(
+            "nonunique/cards.bin size mismatch: expected {expected_cards_len} bytes ({} * {RECORD_SIZE}), got {}",
+            catalog.total_cards(),
+            cards.len()
+        );
+    }
 
     let faction = load_named_bitmap_list(storage, "nonunique/factions", &FACTION_CODES)?;
     let rarity = load_named_bitmap_list(storage, "nonunique/rarity", &["C", "R", "E", "U"])?;
@@ -392,6 +527,65 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
     let sort_index =
         build_nonunique_sort_index(&catalog, &prints, &normalized_names, &empty_families);
 
+    let idgd_catalog_file: NonUniqueIdGdCatalog = if storage.has_file("nonunique/idgd_catalog.json") {
+        read_json(storage, "nonunique/idgd_catalog.json")?
+    } else {
+        NonUniqueIdGdCatalog::default()
+    };
+    let idgd_catalog = idgd_catalog_file.entries;
+    let mut idgd_by_id = BTreeMap::new();
+    let mut id_gd_whole = BTreeMap::new();
+    let mut id_gd_per_line = BTreeMap::new();
+    let mut max_main_lines: u8 = 3;
+
+    for (idx, entry) in idgd_catalog.iter().enumerate() {
+        idgd_by_id.insert(entry.id_gd, idx);
+        let whole_rel = format!("nonunique/id_gd/{}.roar", entry.id_gd);
+        if storage.has_file(&whole_rel) {
+            let bmp = read_roar(storage, &whole_rel)?;
+            if !bmp.is_empty() {
+                id_gd_whole.insert(entry.id_gd, bmp);
+            }
+        }
+        for &line in &entry.main_lines {
+            if line > max_main_lines {
+                max_main_lines = line;
+            }
+            let line_key = NonUniqueEffectLine::Main(line);
+            let rel = format!("nonunique/id_gd/{}_{}.roar", entry.id_gd, line_key.suffix());
+            if storage.has_file(&rel) {
+                let bmp = read_roar(storage, &rel)?;
+                if !bmp.is_empty() {
+                    id_gd_per_line.insert((entry.id_gd, line_key), bmp);
+                }
+            }
+        }
+        if entry.is_echo {
+            let line_key = NonUniqueEffectLine::Echo;
+            let rel = format!("nonunique/id_gd/{}_{}.roar", entry.id_gd, line_key.suffix());
+            if storage.has_file(&rel) {
+                let bmp = read_roar(storage, &rel)?;
+                if !bmp.is_empty() {
+                    id_gd_per_line.insert((entry.id_gd, line_key), bmp);
+                }
+            }
+        }
+    }
+
+    let subtypes_i18n: BTreeMap<String, BTreeMap<String, String>> =
+        if storage.has_file("nonunique/subtypes.json") {
+            read_json(storage, "nonunique/subtypes.json")?
+        } else {
+            BTreeMap::new()
+        };
+
+    let keywords_i18n: BTreeMap<String, BTreeMap<String, String>> =
+        if storage.has_file("nonunique/keywords.json") {
+            read_json(storage, "nonunique/keywords.json")?
+        } else {
+            BTreeMap::new()
+        };
+
     Ok(Some(NonUniqueQueryIndex {
         catalog,
         cards,
@@ -421,6 +615,14 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
         name_search_keys,
         sort_index,
         artist_credits: Default::default(),
+        idgd_catalog,
+        idgd_by_id,
+        id_gd_whole,
+        id_gd_per_line,
+        max_main_lines,
+        built_at_secs,
+        subtypes_i18n,
+        keywords_i18n,
     }))
 }
 
@@ -455,12 +657,13 @@ fn compute_stat_missing(
         let bmp = if prints.len() as u32 == all_prints.len() as u32 && !prints.is_empty() {
             let mut m = RoaringBitmap::new();
             for (idx, meta) in prints.iter().enumerate() {
+                let in_bucket = |v: Option<u8>| v.is_some_and(|x| (x as usize) < VALUE_BUCKETS);
                 let present = match stat {
-                    "main_cost" => meta.main_cost.is_some(),
-                    "recall_cost" => meta.recall_cost.is_some(),
-                    "mountain_power" => meta.mountain_power.is_some(),
-                    "ocean_power" => meta.ocean_power.is_some(),
-                    "forest_power" => meta.forest_power.is_some(),
+                    "main_cost" => in_bucket(meta.main_cost),
+                    "recall_cost" => in_bucket(meta.recall_cost),
+                    "mountain_power" => in_bucket(meta.mountain_power),
+                    "ocean_power" => in_bucket(meta.ocean_power),
+                    "forest_power" => in_bucket(meta.forest_power),
                     _ => false,
                 };
                 if !present {
@@ -493,7 +696,36 @@ impl IdentNeedle {
     fn new(query: &str) -> Self {
         let needle = normalize_name_for_search(query.trim());
         let without_faction = index_core::path::split_collector_faction(&needle).map(|(n, _)| n);
-        Self { needle, without_faction }
+        Self {
+            needle,
+            without_faction,
+        }
+    }
+}
+
+fn insert_collector_key(map: &mut HashMap<String, Vec<u32>>, key: String, print_index: u32) {
+    let list = map.entry(key).or_default();
+    if !list.contains(&print_index) {
+        list.push(print_index);
+    }
+}
+
+fn index_collector_base_keys(map: &mut HashMap<String, Vec<u32>>, code: &str, print_index: u32) {
+    // Strip rarity / card-type suffix: Common, Rare, Out-of-faction Rare (-F), Exalted (-E),
+    // Unique (-U), Hero (-H), Token (-T).
+    for rar in ["-C", "-R", "-F", "-E", "-U", "-H", "-T"] {
+        if let Some(base) = code.strip_suffix(rar) {
+            insert_collector_key(map, base.to_string(), print_index);
+            // For 5-segment promo/alt codes (e.g. `ROC-A-075-H-EN` -> base `ROC-A-075`,
+            // `WCS26-S-010-T-EN` -> base `WCS26-S-010`), also index `<SET>-<NUM>` (`ROC-075`).
+            let parts: Vec<&str> = base.split('-').collect();
+            if parts.len() == 3
+                && !parts[2].is_empty()
+                && parts[2].bytes().all(|b| b.is_ascii_digit())
+            {
+                insert_collector_key(map, format!("{}-{}", parts[0], parts[2]), print_index);
+            }
+        }
     }
 }
 
@@ -508,49 +740,34 @@ fn build_collector_lookup(prints: &[NonUniquePrintMeta]) -> HashMap<String, Vec<
             continue;
         }
         let i = idx as u32;
-        map.entry(norm.clone()).or_default().push(i);
+        insert_collector_key(&mut map, norm.clone(), i);
 
-        // Also index stripped locale suffix (e.g. `SDU-001-C-EN` -> `SDU-001-C`).
+        // Strip locale suffix (e.g. `TBF-045-F-EN` -> `TBF-045-F`, `ROC-A-075-H-EN` -> `ROC-A-075-H`).
         for suffix in ["-EN", "-FR", "-ES", "-DE", "-IT"] {
             if let Some(prefix) = norm.strip_suffix(suffix) {
-                let v = map.entry(prefix.to_string()).or_default();
-                if !v.contains(&i) {
-                    v.push(i);
-                }
-                // And stripped rarity (`SDU-001` from `SDU-001-C`).
-                for rar in ["-C", "-R", "-E", "-U"] {
-                    if let Some(base) = prefix.strip_suffix(rar) {
-                        let bv = map.entry(base.to_string()).or_default();
-                        if !bv.contains(&i) {
-                            bv.push(i);
-                        }
-                    }
-                }
+                insert_collector_key(&mut map, prefix.to_string(), i);
+                index_collector_base_keys(&mut map, prefix, i);
             }
         }
-        // Also stripped rarity directly (`BTG-001-C` -> `BTG-001`).
-        for rar in ["-C", "-R", "-E", "-U"] {
-            if let Some(base) = norm.strip_suffix(rar) {
-                let bv = map.entry(base.to_string()).or_default();
-                if !bv.contains(&i) {
-                    bv.push(i);
-                }
-            }
-        }
+        // Also handle locale-less collector numbers (`BTG-001-H` -> `BTG-001`).
+        index_collector_base_keys(&mut map, &norm, i);
     }
     map
 }
 
-fn collector_sort_parts(raw: Option<&str>) -> (u32, String) {
-    let Some(s) = raw else {
-        return (u32::MAX, String::new());
-    };
-    let num = s
-        .split('-')
-        .nth(1)
-        .and_then(|seg| seg.parse::<u32>().ok())
-        .unwrap_or(u32::MAX);
-    (num, s.to_string())
+/// Extract the numeric collector sequence from a formatted collector number, supporting both
+/// standard 4-segment (`BTG-011-C-EN`, `TBF-045-F-EN`) and 5-segment promo/alt codes
+/// (`ROC-A-075-H-EN`, `WCS26-S-010-T-EN`) by taking the first purely numeric dash-segment after
+/// the set code.
+pub(crate) fn parse_collector_number(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| {
+        s.split('-').skip(1).find_map(|seg| {
+            (!seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| seg.parse::<u32>().ok())
+                .flatten()
+        })
+    })
+    .unwrap_or(u32::MAX)
 }
 
 fn build_nonunique_sort_index(
@@ -573,7 +790,9 @@ fn build_nonunique_sort_index(
             .unwrap_or("")
     };
     let print_faction = |i: usize| prints.get(i).map(|p| p.faction.as_str()).unwrap_or("");
-    let print_col = |i: usize| collector_sort_parts(prints.get(i).and_then(|p| p.collector_number.as_deref()));
+    let print_col_num = |i: usize| {
+        parse_collector_number(prints.get(i).and_then(|p| p.collector_number.as_deref()))
+    };
 
     let mut indices: Vec<u32> = (0..total as u32).collect();
 
@@ -583,13 +802,13 @@ fn build_nonunique_sort_index(
         (
             set_release_rank(print_set(ia)),
             faction_sort_rank(print_faction(ia)),
-            print_col(ia),
+            print_col_num(ia),
             print_ref(ia),
         )
             .cmp(&(
                 set_release_rank(print_set(ib)),
                 faction_sort_rank(print_faction(ib)),
-                print_col(ib),
+                print_col_num(ib),
                 print_ref(ib),
             ))
     });
@@ -601,13 +820,13 @@ fn build_nonunique_sort_index(
         (
             Reverse(set_release_rank(print_set(ia))),
             faction_sort_rank(print_faction(ia)),
-            print_col(ia),
+            print_col_num(ia),
             print_ref(ia),
         )
             .cmp(&(
                 Reverse(set_release_rank(print_set(ib))),
                 faction_sort_rank(print_faction(ib)),
-                print_col(ib),
+                print_col_num(ib),
                 print_ref(ib),
             ))
     });
@@ -618,15 +837,13 @@ fn build_nonunique_sort_index(
         let ib = b as usize;
         (
             print_set_code(ia),
-            faction_sort_rank(print_faction(ia)),
-            print_col(ia),
+            print_col_num(ia),
             set_release_rank(print_set(ia)),
             print_ref(ia),
         )
             .cmp(&(
                 print_set_code(ib),
-                faction_sort_rank(print_faction(ib)),
-                print_col(ib),
+                print_col_num(ib),
                 set_release_rank(print_set(ib)),
                 print_ref(ib),
             ))

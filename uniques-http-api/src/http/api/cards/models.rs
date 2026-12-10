@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use index_core::faction_index::Faction;
+
+use crate::collections::CollectionBitmaps;
 
 // --- Response bodies ---
 
@@ -110,7 +113,7 @@ pub struct CardV2 {
     #[serde(rename = "debug_bga_trigram", skip_serializing_if = "Option::is_none")]
     pub debug_bga_trigram: Option<String>,
     /// Structured effect lines (trigger / condition / output idGd elements), main lines first then
-    /// echo. Only known for uniques (from `cards.bin`); omitted when empty.
+    /// echo, populated for both unique and non-unique prints when present; omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub abilities: Vec<CardAbilityV2>,
 }
@@ -127,7 +130,7 @@ pub enum CardAbilityKind {
 #[serde(rename_all = "camelCase")]
 pub struct CardAbilityV2 {
     pub kind: CardAbilityKind,
-    /// 1-based line number within `kind` (main: M1..M3 position; echo: always 1).
+    /// 1-based line number within `kind` (main: M1..M4 position; echo: always 1).
     pub line: u8,
     pub trigger: Option<CardAbilityElementV2>,
     pub condition: Option<CardAbilityElementV2>,
@@ -273,7 +276,6 @@ pub struct CardsRequest {
     pub limit: usize,
     pub cursor: Option<u32>,
     /// 1-indexed direct page access (via bitmap rank/select), mutually exclusive with `cursor`.
-    /// See `uniques-http-api/plans/20-page-pagination.md`.
     pub page: Option<u32>,
     pub sort: Option<CardsSort>,
     pub filters: AbilityFilters,
@@ -302,5 +304,5 @@ pub struct CardsRequest {
     pub debug_bga_trigram: bool,
     pub with_families: bool,
     pub format: Option<String>,
-    pub collection: Option<String>,
+    pub collection: Option<Arc<CollectionBitmaps>>,
 }

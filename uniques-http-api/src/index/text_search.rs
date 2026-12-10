@@ -9,9 +9,21 @@
 
 use unicode_normalization::UnicodeNormalization;
 
+/// Push `c` into `out`, folding characters that Unicode NFD does not decompose (`ß -> ss`,
+/// `œ -> oe`, `æ -> ae`). Assumes `c` is already lowercased.
+pub(crate) fn push_folded_char(out: &mut String, c: char) {
+    match c {
+        'ß' => out.push_str("ss"),
+        'œ' => out.push_str("oe"),
+        'æ' => out.push_str("ae"),
+        _ => out.push(c),
+    }
+}
+
 /// Normalized form used for text search, on both the indexed side and the query side.
 ///
-/// - diacritics are stripped and letters lowercased (`Élémentaire` → `elementaire`);
+/// - diacritics are stripped, letters lowercased, and non-NFD ligatures/eszett folded
+///   (`Élémentaire` → `elementaire`, `Gießerei` → `giesserei`, `Cœur` → `coeur`);
 /// - every run of characters that is neither a letter nor a digit (punctuation, apostrophes,
 ///   dashes, regular / non-breaking spaces) becomes one regular space;
 /// - `{` and `}` are kept, so game symbols such as `{J}` stay distinct words (`{j}`) instead of
@@ -30,7 +42,7 @@ pub fn search_key(text: &str) -> String {
                 out.push(' ');
             }
             pending_space = false;
-            out.push(c);
+            push_folded_char(&mut out, c);
         } else {
             pending_space = true;
         }
@@ -67,7 +79,6 @@ impl SearchQuery {
         (!terms.is_empty()).then_some(Self { terms })
     }
 
-    #[cfg(test)]
     pub fn terms(&self) -> &[String] {
         &self.terms
     }
@@ -148,5 +159,15 @@ mod tests {
         let q = SearchQuery::parse("kelon piochez").unwrap();
         assert!(q.matches_any_field(&[&name, &effect]));
         assert!(!q.matches(&name));
+    }
+
+    #[test]
+    fn search_key_folds_eszett_and_ligatures() {
+        assert_eq!(search_key("Die Gießerei"), "die giesserei");
+        assert_eq!(search_key("Großer Bwa"), "grosser bwa");
+        assert_eq!(search_key("Cœur d'Æther"), "coeur d aether");
+        assert!(SearchQuery::parse("giesserei")
+            .unwrap()
+            .matches(&search_key("Die Gießerei")));
     }
 }

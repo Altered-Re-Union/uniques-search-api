@@ -20,15 +20,17 @@ pub struct IdGdCatalogEntry {
     pub bitmap_file: String,
     pub element_type: String,
     pub translations: BTreeMap<String, LocaleText>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m1: Option<BitmapMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m2: Option<BitmapMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m3: Option<BitmapMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m4: Option<BitmapMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ec: Option<BitmapMeta>,
-    /// `true` if this idGd appeared on a main effect line (m1/m2/m3) at least once.
+    /// `true` if this idGd appeared on a main effect line (m1/m2/m3/m4) at least once.
     #[serde(default)]
     pub is_main: bool,
     /// `true` if this idGd appeared on an echo effect line (ec) at least once.
@@ -135,8 +137,16 @@ impl IdGdCatalogBuilder {
         }
         let duplicated = crate::idgd_collapse::duplicated_id_gd_from_remap(remap);
 
-        for alias in remap.keys() {
-            self.entries.remove(alias);
+        for (&alias, &canonical) in remap {
+            if alias == canonical {
+                continue;
+            }
+            if let Some(removed) = self.entries.remove(&alias) {
+                if let Some(target) = self.entries.get_mut(&canonical) {
+                    target.seen_main |= removed.seen_main;
+                    target.seen_echo |= removed.seen_echo;
+                }
+            }
         }
 
         for (canonical, dups) in duplicated {
@@ -198,6 +208,7 @@ impl IdGdCatalogBuilder {
                 m1: line_meta(EffectLine::M1),
                 m2: line_meta(EffectLine::M2),
                 m3: line_meta(EffectLine::M3),
+                m4: line_meta(EffectLine::M4),
                 ec: line_meta(EffectLine::Ec),
                 is_main: flags.is_main,
                 is_echo: flags.is_echo,
@@ -255,5 +266,32 @@ mod tests {
         let merged = EffectRegionFlags::merge([&a, &b]);
         assert!(merged.is_main);
         assert!(merged.is_echo);
+    }
+
+    #[test]
+    fn apply_collapse_remap_merges_seen_main_and_echo_flags_into_canonical() {
+        let mut builder = IdGdCatalogBuilder::new();
+        builder.record_effect_line(10, EffectLine::M1);
+        builder.record_effect_line(20, EffectLine::Ec);
+
+        let remap = std::collections::BTreeMap::from([(20u32, 10u32)]);
+        builder.apply_collapse_remap(&remap);
+
+        let mut bitmaps = BitmapStore::new();
+        bitmaps.insert(10, 0);
+        let mut per_line = PerLineBitmapStore::new();
+        per_line.insert(10, EffectLine::M1, 0);
+        per_line.insert(10, EffectLine::Ec, 0);
+
+        let cat = builder.build("TEST", &bitmaps, &BTreeMap::new(), &per_line, &BTreeMap::new());
+        assert_eq!(cat.entries.len(), 1);
+        let entry = &cat.entries[0];
+        assert_eq!(entry.id_gd, 10);
+        assert!(entry.is_main);
+        assert!(
+            entry.is_echo,
+            "seen_echo from collapsed alias 20 must be OR-merged into canonical 10"
+        );
+        assert_eq!(entry.duplicated_id_gd, vec![20]);
     }
 }

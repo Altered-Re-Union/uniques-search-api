@@ -3,58 +3,26 @@ use std::collections::BTreeMap;
 use roaring::RoaringBitmap;
 
 use index_core::bitmap::EffectLine;
+use index_core::faction_index::Faction;
 use index_core::family_catalog::FamilyCatalogEntry;
-use index_core::idgd_catalog::IdGdCatalogEntry;
 use index_core::stat_index::StatField;
 
 use crate::collections::CollectionStore;
-use crate::formats::{FormatIndex, FormatLoadStatus};
-use crate::index::loader::{FamilySpanRange, NonUniqueQueryIndex, SetBitmaps, SET_CORE, SET_COREKS};
+use crate::formats::FormatIndex;
+use crate::index::loader::{FamilySpanRange, NonUniqueQueryIndex};
 use crate::index::UniquesIndex;
 
 use super::error::{QueryError, QueryResult};
 use crate::http::api::cards::models::{
-    CardAbilityElementV2, CardAbilityKind, CardAbilityV2, CardFaction, CardRarityV2, CardSetV2, CardSubTypeV2, CardTypeV2, CardV2, CardsRequest,
-    CardsSort, CompareOp, CostPredicate, CostRelation, EffectCombineMode, FamilyMatchV2, SortDir,
-    SortField,
+    CardAbilityElementV2, CardAbilityKind, CardAbilityV2, CardFaction, CardRarityV2, CardSetV2,
+    CardSubTypeV2, CardTypeV2, CardV2, CardsRequest, CardsSort, CompareOp, CostPredicate,
+    CostRelation, EffectCombineMode, FamilyMatchV2, SortDir, SortField,
 };
-
-fn union_requested_sets(bitmaps: &SetBitmaps, sets: &[String]) -> RoaringBitmap {
-    let has_core = sets.iter().any(|s| s == SET_CORE);
-    let has_coreks = sets.iter().any(|s| s == SET_COREKS);
-    let use_combined = has_core && has_coreks;
-
-    let mut out = RoaringBitmap::new();
-
-    if use_combined {
-        if let Some(combined) = &bitmaps.core_and_coreks {
-            out = combined.clone();
-        } else {
-            if let Some(b) = bitmaps.by_set.get(SET_CORE) {
-                out |= b.clone();
-            }
-            if let Some(b) = bitmaps.by_set.get(SET_COREKS) {
-                out |= b.clone();
-            }
-        }
-    }
-
-    for code in sets {
-        if use_combined && (code == SET_CORE || code == SET_COREKS) {
-            continue;
-        }
-        if let Some(b) = bitmaps.by_set.get(code) {
-            out |= b.clone();
-        }
-    }
-
-    out
-}
 
 pub(crate) fn build_bitmap(
     state: &UniquesIndex,
     format_index: &FormatIndex,
-    collections: &CollectionStore,
+    _collections: &CollectionStore,
     req: &CardsRequest,
 ) -> QueryResult<RoaringBitmap> {
     let mut groups = Vec::new();
@@ -102,11 +70,16 @@ pub(crate) fn build_bitmap(
     }
 
     if !req.sets.is_empty() {
-        groups.push(union_requested_sets(state.set_bitmaps(), &req.sets));
+        groups.push(state.set_bitmaps().union_requested(&req.sets));
     }
 
     if !req.refs.is_empty() {
-        let ref_slices: Vec<&str> = req.refs.iter().map(String::as_str).collect();
+        let normalized: Vec<String> = req
+            .refs
+            .iter()
+            .map(|r| r.trim().to_ascii_uppercase())
+            .collect();
+        let ref_slices: Vec<&str> = normalized.iter().map(String::as_str).collect();
         groups.push(index_core::build_bitmap_from_ref_strs_lenient(
             state.catalog(),
             &ref_slices,
@@ -197,27 +170,8 @@ pub(crate) fn build_bitmap(
         groups.push(unified_search_bitmap(state, q));
     }
 
-    let mut format_exclude: Option<RoaringBitmap> = None;
-    if let Some(id) = &req.format {
-        if let Some(loaded) = format_index.get(id) {
-            match &loaded.status {
-                FormatLoadStatus::Ready {
-                    negated: true,
-                    bitmap,
-                } => format_exclude = Some(bitmap.clone()),
-                FormatLoadStatus::Ready {
-                    negated: false,
-                    bitmap,
-                } => groups.push(bitmap.clone()),
-                FormatLoadStatus::Failed => {}
-            }
-        }
-    }
-
-    if let Some(id) = &req.collection {
-        if let Some(bitmaps) = collections.get(id) {
-            groups.push(bitmaps.unique.clone());
-        }
+    if let Some(bitmaps) = &req.collection {
+        groups.push(bitmaps.unique.clone());
     }
 
     let mut it = groups.into_iter();
@@ -232,8 +186,8 @@ pub(crate) fn build_bitmap(
     if let Some(exclude) = no_effect_exclude {
         out -= exclude;
     }
-    if let Some(exclude) = format_exclude {
-        out -= exclude;
+    if let Some(id) = &req.format {
+        format_index.apply_to_unique(id, &mut out);
     }
     Ok(out)
 }
@@ -279,7 +233,8 @@ fn collector_number_bitmap(state: &UniquesIndex, collector_numbers: &[String]) -
 /// `q`'s single OR'd group: name substring, exact reference, exact collector number.
 fn unified_search_bitmap(state: &UniquesIndex, q: &str) -> RoaringBitmap {
     let mut out = state.name_search_index().bitmap_for_contains(state.catalog(), q);
-    out |= index_core::build_bitmap_from_ref_strs_lenient(state.catalog(), &[q]);
+    let norm_ref = q.trim().to_ascii_uppercase();
+    out |= index_core::build_bitmap_from_ref_strs_lenient(state.catalog(), &[norm_ref.as_str()]);
     for card_index in state.resolve_card_indices_by_collector_number(q) {
         out.insert(card_index);
     }
@@ -288,6 +243,44 @@ fn unified_search_bitmap(state: &UniquesIndex, q: &str) -> RoaringBitmap {
 
 fn all_cards_bitmap(state: &UniquesIndex) -> RoaringBitmap {
     state.present_cards().clone()
+}
+
+/// Evaluate a cost/power predicate against any 0..=15 bucket provider (unique and non-unique).
+pub(crate) fn evaluate_cost_predicate(
+    pred: &CostPredicate,
+    mut get_bucket: impl FnMut(u8) -> Option<RoaringBitmap>,
+) -> RoaringBitmap {
+    let mut out = RoaringBitmap::new();
+    match pred {
+        CostPredicate::Exact(v) => {
+            if let Some(bmp) = get_bucket(*v) {
+                out |= bmp;
+            }
+        }
+        CostPredicate::AnyOf(values) => {
+            for &v in values {
+                if let Some(bmp) = get_bucket(v) {
+                    out |= bmp;
+                }
+            }
+        }
+        CostPredicate::RangeBounds(bounds) => {
+            for candidate in 0u8..=15u8 {
+                let keep = bounds.iter().all(|(op, value)| match op {
+                    CompareOp::Gt => candidate > *value,
+                    CompareOp::Gte => candidate >= *value,
+                    CompareOp::Lt => candidate < *value,
+                    CompareOp::Lte => candidate <= *value,
+                });
+                if keep {
+                    if let Some(bmp) = get_bucket(candidate) {
+                        out |= bmp;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn bitmap_for_cost_predicate(
@@ -299,32 +292,7 @@ fn bitmap_for_cost_predicate(
     let Some(buckets) = state.stats().get(&field) else {
         return Err(QueryError::invalid(format!("missing stats index for {label}")));
     };
-
-    let mut out = RoaringBitmap::new();
-    match pred {
-        CostPredicate::Exact(v) => {
-            out |= buckets[*v as usize].clone();
-        }
-        CostPredicate::AnyOf(values) => {
-            for &v in values {
-                out |= buckets[v as usize].clone();
-            }
-        }
-        CostPredicate::RangeBounds(bounds) => {
-            for v in 0u8..=15u8 {
-                let keep = bounds.iter().all(|(op, value)| match op {
-                    CompareOp::Gt => v > *value,
-                    CompareOp::Gte => v >= *value,
-                    CompareOp::Lt => v < *value,
-                    CompareOp::Lte => v <= *value,
-                });
-                if keep {
-                    out |= buckets[v as usize].clone();
-                }
-            }
-        }
-    }
-    Ok(out)
+    Ok(evaluate_cost_predicate(pred, |v| buckets.get(v as usize).cloned()))
 }
 
 pub(crate) fn combine_effect_bitmaps(
@@ -360,13 +328,17 @@ pub(crate) fn effect_slot_bitmap(
         return None;
     }
 
-    let line_matches = [EffectLine::M1, EffectLine::M2, EffectLine::M3].map(|line| {
-        bitmap_intersect_buckets_on_line(state, line, triggers, conditions, outputs)
-    });
+    let line_matches = [
+        EffectLine::M1,
+        EffectLine::M2,
+        EffectLine::M3,
+        EffectLine::M4,
+    ]
+    .map(|line| bitmap_intersect_buckets_on_line(state, line, triggers, conditions, outputs));
     Some(combine_line_matches(&line_matches, match_count))
 }
 
-fn combine_line_matches(line_matches: &[Option<RoaringBitmap>; 3], match_count: u8) -> RoaringBitmap {
+fn combine_line_matches(line_matches: &[Option<RoaringBitmap>; 4], match_count: u8) -> RoaringBitmap {
     match match_count {
         1 => line_matches
             .iter()
@@ -374,8 +346,8 @@ fn combine_line_matches(line_matches: &[Option<RoaringBitmap>; 3], match_count: 
             .fold(RoaringBitmap::new(), |acc, bmp| acc | bmp),
         2 => {
             let mut out = RoaringBitmap::new();
-            for i in 0..3 {
-                for j in i + 1..3 {
+            for i in 0..4 {
+                for j in i + 1..4 {
                     if let (Some(a), Some(b)) = (&line_matches[i], &line_matches[j]) {
                         out |= &(a & b);
                     }
@@ -383,12 +355,28 @@ fn combine_line_matches(line_matches: &[Option<RoaringBitmap>; 3], match_count: 
             }
             out
         }
-        3 => match (
+        3 => {
+            let mut out = RoaringBitmap::new();
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    for k in j + 1..4 {
+                        if let (Some(a), Some(b), Some(c)) =
+                            (&line_matches[i], &line_matches[j], &line_matches[k])
+                        {
+                            out |= &(a & b & c);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        4 => match (
             &line_matches[0],
             &line_matches[1],
             &line_matches[2],
+            &line_matches[3],
         ) {
-            (Some(a), Some(b), Some(c)) => a & b & c,
+            (Some(a), Some(b), Some(c), Some(d)) => a & b & c & d,
             _ => RoaringBitmap::new(),
         },
         _ => RoaringBitmap::new(),
@@ -404,13 +392,19 @@ fn bitmap_intersect_buckets_on_line(
 ) -> Option<RoaringBitmap> {
     let mut groups: Vec<RoaringBitmap> = Vec::new();
     if !triggers.is_empty() {
-        groups.push(bitmap_line_any_ids(state, line, triggers));
+        groups.push(crate::index::unified_effects::union_unique_on_line(
+            state, line, triggers,
+        ));
     }
     if !conditions.is_empty() {
-        groups.push(bitmap_line_any_ids(state, line, conditions));
+        groups.push(crate::index::unified_effects::union_unique_on_line(
+            state, line, conditions,
+        ));
     }
     if !outputs.is_empty() {
-        groups.push(bitmap_line_any_ids(state, line, outputs));
+        groups.push(crate::index::unified_effects::union_unique_on_line(
+            state, line, outputs,
+        ));
     }
     let mut it = groups.into_iter();
     let mut bmp = it.next()?;
@@ -420,27 +414,9 @@ fn bitmap_intersect_buckets_on_line(
     Some(bmp)
 }
 
-fn bitmap_line_any_ids(state: &UniquesIndex, line: EffectLine, ids: &[u32]) -> RoaringBitmap {
-    let mut out = RoaringBitmap::new();
-    for &id in ids {
-        out |= bitmap_line(state, line, id);
-    }
-    out
-}
-
-fn bitmap_line(state: &UniquesIndex, line: EffectLine, id_gd: u32) -> RoaringBitmap {
-    let resolved = state.resolve_id_gd(id_gd);
-    state
-        .id_gd_per_line()
-        .get(&(resolved, line))
-        .cloned()
-        .unwrap_or_else(RoaringBitmap::new)
-}
-
 pub(crate) fn card_v2_from_index(
     state: &UniquesIndex,
     card_index: u32,
-    idgd_by_id: &BTreeMap<u32, &IdGdCatalogEntry>,
     debug_bga_trigram: bool,
 ) -> QueryResult<CardV2> {
     let reference = state
@@ -456,7 +432,10 @@ pub(crate) fn card_v2_from_index(
         .family_for_bit(card_index)
         .map_err(|e| QueryError::invalid(format!("family lookup for card_index {card_index}: {e}")))?;
 
-    let faction_code = faction_from_code(view.faction_code());
+    let faction_code = Faction::from_faction_code(view.faction_code())
+        .map(Faction::reference)
+        .unwrap_or("UN")
+        .to_string();
     let faction_name = index_core::faction_display_name(&faction_code)
         .unwrap_or("")
         .to_string();
@@ -484,8 +463,8 @@ pub(crate) fn card_v2_from_index(
             code: faction_code,
             name: faction_name,
         },
-        main_effect: build_main_effect_localized(idgd_by_id, &view),
-        echo_effect: build_echo_effect_localized(idgd_by_id, &view),
+        main_effect: build_main_effect_localized(state, &view),
+        echo_effect: build_echo_effect_localized(state, &view),
         collector_number: build_collector_number(family, card_index),
         card_type: None,
         rarity: None,
@@ -498,7 +477,7 @@ pub(crate) fn card_v2_from_index(
         reserve: None,
         legal_formats: None,
         debug_bga_trigram: debug_bga_trigram.then(|| build_debug_bga_trigram(&view)),
-        abilities: build_abilities(state, idgd_by_id, &view),
+        abilities: build_abilities(state, &view),
     })
 }
 
@@ -525,22 +504,6 @@ pub fn rarity_v2_from_code(code: &str) -> CardRarityV2 {
             name: other.to_string(),
         },
     }
-}
-
-pub fn unique_legal_formats(card_index: u32, formats: &FormatIndex) -> Option<Vec<String>> {
-    if formats.by_id.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for (id, loaded) in &formats.by_id {
-        if let FormatLoadStatus::Ready { negated, bitmap } = &loaded.status {
-            let matches = bitmap.contains(card_index);
-            if (*negated && !matches) || (!*negated && matches) {
-                out.push(id.clone());
-            }
-        }
-    }
-    Some(out)
 }
 
 /// Populate unified-search metadata (`rarity`, `cardType`, `isBanned`, `isErrated`, `isSuspended`,
@@ -570,7 +533,7 @@ pub fn enrich_unique_card_v2(
     card.is_banned = Some(index.banned().contains(card_index));
     card.is_errated = Some(index.errated().contains(card_index));
     card.is_suspended = Some(index.suspended().contains(card_index));
-    card.legal_formats = unique_legal_formats(card_index, formats);
+    card.legal_formats = formats.unique_legal_formats(card_index);
 }
 
 /// Assemble a full `CardV2` for a non-unique print in `NonUniqueQueryIndex`.
@@ -579,8 +542,11 @@ pub fn nonunique_card_v2(
     print_index: u32,
     families: &BTreeMap<i64, FamilyCatalogEntry>,
     subtype_names: &BTreeMap<String, BTreeMap<String, String>>,
+    formats: &FormatIndex,
+    aliases: &index_core::idgd_collapse::IdGdAliasMap,
 ) -> Option<CardV2> {
     let reference = nu.reference_for(print_index)?.to_string();
+    let legal_formats = formats.nonunique_legal_formats(print_index);
     if let Some(meta) = nu.print_for(print_index) {
         let fam = families.get(&meta.card_family_id);
         let name = fam.map(|f| f.name.clone()).unwrap_or_default();
@@ -621,6 +587,7 @@ pub fn nonunique_card_v2(
                 }),
             })
             .collect();
+        let abilities = build_nonunique_abilities(nu, &meta.abilities, aliases);
 
         Some(CardV2 {
             reference,
@@ -654,9 +621,9 @@ pub fn nonunique_card_v2(
             is_suspended: Some(meta.is_suspended),
             permanent: meta.permanent,
             reserve: meta.reserve,
-            legal_formats: None,
+            legal_formats,
             debug_bga_trigram: None,
-            abilities: Vec::new(),
+            abilities,
         })
     } else {
         // Fallback when legacy index lacks `prints.json`.
@@ -730,11 +697,67 @@ pub fn nonunique_card_v2(
             is_suspended: Some(nu.suspended.contains(print_index)),
             permanent: None,
             reserve: None,
-            legal_formats: None,
+            legal_formats,
             debug_bga_trigram: None,
             abilities: Vec::new(),
         })
     }
+}
+
+fn build_nonunique_abilities(
+    nu: &NonUniqueQueryIndex,
+    lines: &[index_core::nonunique::NonUniqueAbilityLine],
+    aliases: &index_core::idgd_collapse::IdGdAliasMap,
+) -> Vec<CardAbilityV2> {
+    let element = |id: Option<u32>| -> Option<CardAbilityElementV2> {
+        let raw_id = id?;
+        let id_gd = aliases.resolve(raw_id);
+        let text = nu
+            .idgd_by_id
+            .get(&raw_id)
+            .or_else(|| nu.idgd_by_id.get(&id_gd))
+            .and_then(|&idx| nu.idgd_catalog.get(idx))
+            .map(|entry| {
+                entry
+                    .translations
+                    .iter()
+                    .filter(|(_, v)| {
+                        !v.trim().is_empty() && !index_core::effect_text::is_empty_sentinel(v)
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(CardAbilityElementV2 { id_gd, text })
+    };
+    let mut main_out = Vec::new();
+    let mut echo_out = Vec::new();
+    for l in lines {
+        let trigger = element(l.trigger);
+        let condition = element(l.condition);
+        let output = element(l.output);
+        if trigger.is_none() && condition.is_none() && output.is_none() {
+            continue;
+        }
+        let ab = CardAbilityV2 {
+            kind: if l.is_echo {
+                CardAbilityKind::Echo
+            } else {
+                CardAbilityKind::Main
+            },
+            line: l.line,
+            trigger,
+            condition,
+            output,
+        };
+        if l.is_echo {
+            echo_out.push(ab);
+        } else {
+            main_out.push(ab);
+        }
+    }
+    main_out.extend(echo_out);
+    main_out
 }
 
 pub fn subtype_names_from_index(index: &UniquesIndex) -> BTreeMap<String, BTreeMap<String, String>> {
@@ -751,7 +774,8 @@ pub fn subtype_names_from_index(index: &UniquesIndex) -> BTreeMap<String, BTreeM
 }
 
 /// `SET-FAMILY-U-UID` (e.g. `BTG-011-U-5`) — `None` if either `set.code` or
-/// `collector_family_number` is missing (older index, or the deferred `cardsdata.rs` path).
+/// `collector_family_number` is missing (e.g. legacy indexes built before collector-number
+/// ingestion).
 fn build_collector_number(family: &index_core::catalog::FamilyEntry, card_index: u32) -> Option<String> {
     let code = family.set.code.as_deref()?;
     let family_collector_number = family.collector_family_number.as_deref()?;
@@ -786,9 +810,8 @@ fn family_match_from_index(
     })
 }
 
-/// `page` is 1-indexed and always applied (defaulting to page 1) — an unbounded response here is
-/// exactly the "browsing a whole unique category crashes the renderer" problem Lot 3 fixes, so
-/// unlike before this lot, `withFamilies` no longer returns every matching family in one response.
+/// `page` is 1-indexed and always applied (defaulting to page 1) so `withFamilies` slices matching
+/// families by `page` and `limit` rather than returning an unbounded response.
 pub(crate) fn families_from_bitmap(
     state: &UniquesIndex,
     bitmap: &RoaringBitmap,
@@ -813,7 +836,7 @@ pub(crate) fn families_from_bitmap(
         matches.push((group, count, card_index));
     }
 
-    let start = page.unwrap_or(1).saturating_sub(1) as usize * limit;
+    let start = (page.unwrap_or(1).saturating_sub(1) as usize).saturating_mul(limit);
     let mut families = Vec::new();
     let mut example_indices = Vec::new();
     for (group, count, card_index) in matches.into_iter().skip(start).take(limit) {
@@ -833,18 +856,9 @@ pub(crate) fn cards_from_indices(
     indices: &[u32],
     debug_bga_trigram: bool,
 ) -> QueryResult<Vec<CardV2>> {
-    let idgd_by_id: BTreeMap<u32, &IdGdCatalogEntry> = state
-        .idgd_catalog()
-        .entries
-        .iter()
-        .map(|e| (e.id_gd, e))
-        .collect();
-
     indices
         .iter()
-        .map(|&card_index| {
-            card_v2_from_index(state, card_index, &idgd_by_id, debug_bga_trigram)
-        })
+        .map(|&card_index| card_v2_from_index(state, card_index, debug_bga_trigram))
         .collect()
 }
 
@@ -871,7 +885,7 @@ pub(crate) fn page_cards_v2_sorted(
 ) -> QueryResult<(Vec<CardV2>, Option<u32>)> {
     if let Some(sort) = sort {
         let offset = page
-            .map(|p| p.saturating_sub(1) as usize * limit)
+            .map(|p| (p.saturating_sub(1) as usize).saturating_mul(limit))
             .unwrap_or_else(|| cursor.unwrap_or(0) as usize);
         let (cards, next_offset_cursor) =
             page_sorted_cards(state, bitmap, offset, limit, sort, debug_bga_trigram)?;
@@ -883,24 +897,8 @@ pub(crate) fn page_cards_v2_sorted(
         return Ok((cards, next_cursor));
     }
 
-    let idgd_by_id: BTreeMap<u32, &IdGdCatalogEntry> = state
-        .idgd_catalog()
-        .entries
-        .iter()
-        .map(|e| (e.id_gd, e))
-        .collect();
-
     let indices = window_indices(bitmap, cursor, page, limit);
-
-    let mut out = Vec::with_capacity(indices.len());
-    for card_index in &indices {
-        out.push(card_v2_from_index(
-            state,
-            *card_index,
-            &idgd_by_id,
-            debug_bga_trigram,
-        )?);
-    }
+    let out = cards_from_indices(state, &indices, debug_bga_trigram)?;
 
     // The "there's more, here's where to resume" cursor only makes sense for the legacy scheme —
     // page-based pagination doesn't need it, the client just requests `page + 1` directly.
@@ -1116,22 +1114,9 @@ fn window_indices(
     it.take(limit).collect()
 }
 
-fn faction_from_code(code: u8) -> String {
-    match code {
-        1 => "AX",
-        2 => "BR",
-        3 => "LY",
-        4 => "MU",
-        5 => "OR",
-        6 => "YZ",
-        _ => "UN",
-    }
-    .to_string()
-}
-
 fn build_debug_bga_trigram(view: &index_core::compact::CompactCardView<'_>) -> String {
     let mut triplets: Vec<String> = Vec::new();
-    for g in 0..3 {
+    for g in 0..index_core::compact::MAIN_EFFECT_COUNT {
         if let Some(triplet) = format_tco_triplet(view.main_effect_group(g)) {
             triplets.push(triplet);
         }
@@ -1150,13 +1135,14 @@ fn format_tco_triplet([t, c, o]: [u16; 3]) -> Option<String> {
 }
 
 fn build_main_effect_localized(
-    idgd_by_id: &BTreeMap<u32, &IdGdCatalogEntry>,
+    state: &UniquesIndex,
     view: &index_core::compact::CompactCardView<'_>,
 ) -> BTreeMap<String, String> {
-    let groups: [[u16; 3]; 3] = [
+    let groups: [[u16; 3]; index_core::compact::MAIN_EFFECT_COUNT] = [
         view.main_effect_group(0),
         view.main_effect_group(1),
         view.main_effect_group(2),
+        view.main_effect_group(3),
     ];
 
     let mut locales: BTreeMap<String, ()> = BTreeMap::new();
@@ -1166,7 +1152,7 @@ fn build_main_effect_localized(
             if id == 0 {
                 continue;
             }
-            if let Some(entry) = idgd_by_id.get(&(id as u32)) {
+            if let Some(entry) = state.idgd_entry(state.resolve_id_gd(id as u32)) {
                 for k in entry.translations.keys() {
                     locales.insert(k.clone(), ());
                 }
@@ -1178,7 +1164,7 @@ fn build_main_effect_localized(
     for locale in locales.keys() {
         let mut lines: Vec<String> = Vec::new();
         for [t, c, o] in groups {
-            if let Some(line) = build_effect_line_localized(idgd_by_id, [t, c, o], locale) {
+            if let Some(line) = build_effect_line_localized(state, [t, c, o], locale) {
                 lines.push(line);
             }
         }
@@ -1190,7 +1176,7 @@ fn build_main_effect_localized(
 }
 
 fn build_echo_effect_localized(
-    idgd_by_id: &BTreeMap<u32, &IdGdCatalogEntry>,
+    state: &UniquesIndex,
     view: &index_core::compact::CompactCardView<'_>,
 ) -> BTreeMap<String, String> {
     let [t, c, o] = view.echo_effect();
@@ -1201,7 +1187,7 @@ fn build_echo_effect_localized(
         if id == 0 {
             continue;
         }
-        if let Some(entry) = idgd_by_id.get(&(id as u32)) {
+        if let Some(entry) = state.idgd_entry(state.resolve_id_gd(id as u32)) {
             for k in entry.translations.keys() {
                 locales.insert(k.clone(), ());
             }
@@ -1210,7 +1196,7 @@ fn build_echo_effect_localized(
 
     let mut out = BTreeMap::new();
     for locale in locales.keys() {
-        if let Some(line) = build_effect_line_localized(idgd_by_id, [t, c, o], locale) {
+        if let Some(line) = build_effect_line_localized(state, [t, c, o], locale) {
             out.insert(locale.clone(), line);
         }
     }
@@ -1218,7 +1204,7 @@ fn build_echo_effect_localized(
 }
 
 fn build_effect_line_localized(
-    idgd_by_id: &BTreeMap<u32, &IdGdCatalogEntry>,
+    state: &UniquesIndex,
     [t, c, o]: [u16; 3],
     locale: &str,
 ) -> Option<String> {
@@ -1230,11 +1216,11 @@ fn build_effect_line_localized(
         if id == 0 {
             continue;
         }
-        let text = idgd_by_id
-            .get(&(id as u32))
+        let text = state
+            .idgd_entry(state.resolve_id_gd(id as u32))
             .map(|entry| pick_translation(&entry.translations, locale))
             .unwrap_or_default();
-        if !text.is_empty() {
+        if !text.is_empty() && !index_core::effect_text::is_empty_sentinel(&text) {
             parts.push(text);
         }
     }
@@ -1261,7 +1247,6 @@ fn pick_translation(map: &BTreeMap<String, index_core::card::LocaleText>, locale
 /// the alias map so they match `/api/v2/effects` and the `effect[N][t|c|o]` filters.
 fn build_abilities(
     state: &UniquesIndex,
-    idgd_by_id: &BTreeMap<u32, &IdGdCatalogEntry>,
     view: &index_core::compact::CompactCardView<'_>,
 ) -> Vec<CardAbilityV2> {
     let element = |id: u16| -> Option<CardAbilityElementV2> {
@@ -1269,13 +1254,15 @@ fn build_abilities(
             return None;
         }
         let id_gd = state.resolve_id_gd(id as u32);
-        let text = idgd_by_id
-            .get(&id_gd)
+        let text = state
+            .idgd_entry(id_gd)
             .map(|entry| {
                 entry
                     .translations
                     .iter()
-                    .filter(|(_, t)| !t.text.is_empty())
+                    .filter(|(_, t)| {
+                        !t.text.is_empty() && !index_core::effect_text::is_empty_sentinel(&t.text)
+                    })
                     .map(|(locale, t)| (locale.clone(), t.text.clone()))
                     .collect()
             })
@@ -1295,7 +1282,7 @@ fn build_abilities(
         })
     };
 
-    let mut out: Vec<CardAbilityV2> = (0..3u8)
+    let mut out: Vec<CardAbilityV2> = (0..index_core::compact::MAIN_EFFECT_COUNT as u8)
         .filter_map(|g| ability(CardAbilityKind::Main, g + 1, view.main_effect_group(g as usize)))
         .collect();
     out.extend(ability(CardAbilityKind::Echo, 1, view.echo_effect()));
@@ -1810,6 +1797,9 @@ mod tests {
                 status: FormatLoadStatus::Ready {
                     negated: false,
                     bitmap: allowed,
+                    nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: true,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -1848,6 +1838,9 @@ mod tests {
                 status: FormatLoadStatus::Ready {
                     negated: true,
                     bitmap: excluded,
+                    nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: false,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -1914,6 +1907,9 @@ mod tests {
                 status: FormatLoadStatus::Ready {
                     negated: false,
                     bitmap: allowed,
+                    nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: true,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -2025,8 +2021,10 @@ mod tests {
             dir: SortDir::Desc,
         };
         let (pr, _) = page_cards_v2_sorted(state.index().as_ref(), &bmp, None, None, 2, Some(&ref_desc), false).unwrap();
-        assert_eq!(pr[0].reference, "ALT_COREKS_B_AX_01_U_1");
-        assert_eq!(pr[1].reference, "ALT_CORE_B_AX_01_U_1");
+        // Lexicographical reference order: ASCII '_' (95) > 'K' (75), so `ALT_CORE_...` sorts
+        // after `ALT_COREKS_...` in asc and first in desc (matching non-unique reference sort).
+        assert_eq!(pr[0].reference, "ALT_CORE_B_AX_01_U_1");
+        assert_eq!(pr[1].reference, "ALT_COREKS_B_AX_01_U_1");
     }
 
     #[test]
@@ -2315,8 +2313,12 @@ mod tests {
         assert_eq!(bmp.len(), state.index().manifest().total_bit_span as u64);
     }
 
-    fn idgd_text_entry(id_gd: u32, element_type: &str, texts: &[(&str, &str)]) -> IdGdCatalogEntry {
-        IdGdCatalogEntry {
+    fn idgd_text_entry(
+        id_gd: u32,
+        element_type: &str,
+        texts: &[(&str, &str)],
+    ) -> index_core::idgd_catalog::IdGdCatalogEntry {
+        index_core::idgd_catalog::IdGdCatalogEntry {
             id_gd,
             card_count: 1,
             bitmap_bytes: 0,
@@ -2337,6 +2339,7 @@ mod tests {
             m1: None,
             m2: None,
             m3: None,
+            m4: None,
             ec: None,
             is_main: true,
             is_echo: false,
@@ -2348,17 +2351,27 @@ mod tests {
     fn abilities_serialized_per_line_with_tco_elements() {
         let state = test_state();
         let index = state.index();
+        drop(state);
+        let mut index = std::sync::Arc::try_unwrap(index)
+            .ok()
+            .expect("fresh test index");
         // Fixture card 5: main M1 = [24 T, 191 C, 90 O], echo = [24 T, -, 42 O].
-        let t24 = idgd_text_entry(24, "TRIGGER", &[("en_US", "{J}"), ("fr_FR", "{J}")]);
-        let c191 = idgd_text_entry(191, "CONDITION", &[("en_US", "If you have a Plant:"), ("fr_FR", "")]);
-        let o90 = idgd_text_entry(90, "OUTPUT", &[("en_US", "Draw a card.")]);
-        let mut idgd_by_id: BTreeMap<u32, &IdGdCatalogEntry> =
-            index.idgd_catalog().entries.iter().map(|e| (e.id_gd, e)).collect();
-        idgd_by_id.insert(24, &t24);
-        idgd_by_id.insert(191, &c191);
-        idgd_by_id.insert(90, &o90);
+        for entry in [
+            idgd_text_entry(24, "TRIGGER", &[("en_US", "{J}"), ("fr_FR", "{J}")]),
+            idgd_text_entry(191, "CONDITION", &[("en_US", "If you have a Plant:"), ("fr_FR", "")]),
+            idgd_text_entry(90, "OUTPUT", &[("en_US", "Draw a card.")]),
+        ] {
+            let id_gd = entry.id_gd;
+            if let Some(&pos) = index.idgd_by_id.get(&id_gd) {
+                index.idgd_catalog.entries[pos] = entry;
+            } else {
+                let pos = index.idgd_catalog.entries.len();
+                index.idgd_catalog.entries.push(entry);
+                index.idgd_by_id.insert(id_gd, pos);
+            }
+        }
 
-        let card = card_v2_from_index(index.as_ref(), 5, &idgd_by_id, false).unwrap();
+        let card = card_v2_from_index(&index, 5, false).unwrap();
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(
             json["abilities"],
@@ -2390,12 +2403,101 @@ mod tests {
     fn abilities_absent_when_card_has_no_effect_ids() {
         let state = test_state();
         let index = state.index();
-        let idgd_by_id: BTreeMap<u32, &IdGdCatalogEntry> =
-            index.idgd_catalog().entries.iter().map(|e| (e.id_gd, e)).collect();
         // Fixture card 7 has an all-zero compact record.
-        let card = card_v2_from_index(index.as_ref(), 7, &idgd_by_id, false).unwrap();
+        let card = card_v2_from_index(index.as_ref(), 7, false).unwrap();
         assert!(card.abilities.is_empty());
         let json = serde_json::to_value(&card).unwrap();
         assert!(json.get("abilities").is_none());
+    }
+
+    #[test]
+    fn main_and_echo_effect_resolve_aliased_id_gd() {
+        use index_core::card::LocaleText;
+        use index_core::catalog::{Catalog, FamilyEntry, FamilySet};
+        use index_core::compact::{encode_record, CompactCardFields};
+        use index_core::idgd_catalog::{IdGdCatalog, IdGdCatalogEntry};
+        use index_core::idgd_collapse::IdGdAliasMap;
+
+        let catalog = Catalog {
+            set: "TEST".to_string(),
+            faction_order: vec!["AX".to_string()],
+            families: vec![FamilyEntry {
+                start_bit: 0,
+                faction: "AX".to_string(),
+                family_number: "01".to_string(),
+                family_id: "AX_01".to_string(),
+                source_set: None,
+                max_unique_id: 1,
+                card_count: 1,
+                first_reference: "ALT_TEST_B_AX_01_U_1".to_string(),
+                name: BTreeMap::from([("en_US".to_string(), "Alias Test".to_string())]),
+                artist: String::new(),
+                card_sub_types: vec![],
+                set: FamilySet {
+                    reference: "TEST".to_string(),
+                    name: "Test".to_string(),
+                    code: Some("TST".to_string()),
+                },
+                card_family_id: None,
+                collector_family_number: Some("001".to_string()),
+            }],
+            total_bit_span: 1,
+        };
+        let mut index = UniquesIndex::minimal_for_test(catalog, 1);
+        index.idgd_catalog = IdGdCatalog {
+            set: "TEST".to_string(),
+            entries: vec![IdGdCatalogEntry {
+                id_gd: 214,
+                card_count: 1,
+                bitmap_bytes: 1,
+                bitmap_file: "214.roar".to_string(),
+                element_type: "OUTPUT".to_string(),
+                translations: BTreeMap::from([
+                    (
+                        "en_US".to_string(),
+                        LocaleText {
+                            locale: "en_US".to_string(),
+                            text: "Draw a card.".to_string(),
+                        },
+                    ),
+                    (
+                        "fr_FR".to_string(),
+                        LocaleText {
+                            locale: "fr_FR".to_string(),
+                            text: "Piochez une carte.".to_string(),
+                        },
+                    ),
+                ]),
+                m1: None,
+                m2: None,
+                m3: None,
+                m4: None,
+                ec: None,
+                is_main: true,
+                is_echo: true,
+                duplicated_id_gd: vec![95],
+            }],
+        };
+        index.idgd_by_id = HashMap::from([(214, 0)]);
+        index.id_gd_aliases = IdGdAliasMap::from_catalog(&index.idgd_catalog);
+        // Unremapped compact record stores collapsed alias ID 95 -> canonical 214.
+        let fields = CompactCardFields {
+            faction_code: 1,
+            main_cost: 2,
+            recall_cost: 2,
+            mountain_power: 1,
+            ocean_power: 1,
+            forest_power: 1,
+            main_effect: [[0, 0, 95], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+            echo_effect: [0, 0, 95],
+        };
+        index.cards = encode_record(&fields).to_vec();
+        index.present_cards.insert(0);
+
+        let card = card_v2_from_index(&index, 0, false).unwrap();
+        assert_eq!(card.main_effect.get("en_US").map(String::as_str), Some("Draw a card."));
+        assert_eq!(card.main_effect.get("fr_FR").map(String::as_str), Some("Piochez une carte."));
+        assert_eq!(card.echo_effect.get("en_US").map(String::as_str), Some("Draw a card."));
+        assert_eq!(card.echo_effect.get("fr_FR").map(String::as_str), Some("Piochez une carte."));
     }
 }

@@ -16,7 +16,7 @@ pub fn router(collections: &CollectionsSettings, cards: &CardsSettings) -> Route
         .merge(artists::router())
         .merge(cards::router(cards))
         .merge(collections::router(collections))
-        .merge(effects::router())
+        .merge(effects::router(cards))
         .merge(family::router())
         .merge(search::router(cards))
 }

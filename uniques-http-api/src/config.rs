@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use axum::http::HeaderValue;
+use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
     pub server: ServerSettings,
+    #[serde(default)]
+    pub http: HttpSettings,
     pub index: IndexSettings,
     #[serde(default)]
     pub formats: Option<FormatsSettings>,
@@ -15,6 +18,39 @@ pub struct Settings {
     pub cards: CardsSettings,
     #[serde(default)]
     pub artists: ArtistsSettings,
+}
+
+/// `[http]`: HTTP middleware settings (CORS allowlist).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HttpSettings {
+    /// Allowed `Origin` values for CORS responses (e.g. `["https://alteredcore.com"]`).
+    /// Also accepts a comma-separated string via `HTTP__CORS_ALLOWED_ORIGINS`.
+    /// Empty (default) enables permissive CORS (`Access-Control-Allow-Origin: *`).
+    #[serde(default, deserialize_with = "deserialize_origin_list")]
+    pub cors_allowed_origins: Vec<String>,
+}
+
+fn deserialize_origin_list<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<String>),
+        One(String),
+    }
+
+    let raw = match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::Many(items)) => items,
+        Some(OneOrMany::One(csv)) => csv.split(',').map(str::to_string).collect(),
+    };
+    Ok(raw
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
 }
 
 /// `[artists]`: where the artist credit -> searchable names mapping (`artist[]` filter,
@@ -63,20 +99,12 @@ impl Default for CollectionsSettings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CardsSettings {
-    /// Max POST body size for `POST /api/v2/cards` (same params as `GET`, carried in the body);
-    /// `0` keeps Axum's default (2 MiB). See `uniques-http-api/plans/25-post-cards-endpoint.md`.
+    /// Max POST body size for `POST /api/v2/cards` and `POST /api/v2/search` (same params as
+    /// `GET`, carried in the body); `0` keeps Axum's default (2 MiB).
     #[serde(default)]
     pub max_post_payload_bytes: u64,
-}
-
-impl Default for CardsSettings {
-    fn default() -> Self {
-        Self {
-            max_post_payload_bytes: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -283,11 +311,53 @@ fn validate_settings(settings: &Settings) -> Result<()> {
     validate_reload(&settings.index.reload)?;
     if let Some(formats) = &settings.formats {
         if formats.reload_interval_secs > 0 && !formats.is_enabled() {
-            bail!("formats.reload_interval_secs requires formats.source.path to be set");
+            bail!(
+                "formats.reload_interval_secs requires formats.source.path or formats.source.manifest_url to be set"
+            );
         }
     }
+    validate_http(&settings.http)?;
     validate_collections(&settings.collections)?;
     validate_cards(&settings.cards)?;
+    Ok(())
+}
+
+fn validate_http(http: &HttpSettings) -> Result<()> {
+    for raw in &http.cors_allowed_origins {
+        let origin = raw.trim();
+        if origin.is_empty() {
+            continue;
+        }
+        if origin == "*" {
+            bail!(
+                "http.cors_allowed_origins must not contain '*'; leave it empty for permissive CORS"
+            );
+        }
+        if origin.ends_with('/') {
+            bail!(
+                "invalid http.cors_allowed_origins entry {origin:?}: omit trailing slash (expected scheme://host[:port])"
+            );
+        }
+        HeaderValue::from_str(origin)
+            .with_context(|| format!("invalid HTTP header value in http.cors_allowed_origins: {origin:?}"))?;
+        let parsed = url::Url::parse(origin)
+            .with_context(|| format!("invalid origin URL in http.cors_allowed_origins: {origin:?}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            bail!(
+                "invalid http.cors_allowed_origins entry {origin:?}: expected http:// or https:// origin with host"
+            );
+        }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            bail!(
+                "invalid http.cors_allowed_origins entry {origin:?}: origin must not include userinfo, path, query, or fragment"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -329,6 +399,132 @@ mod tests {
         assert!(settings.index.reload.interval_secs.is_none());
         assert!(settings.index.object_store.url.is_empty());
         assert!(settings.artists.cardsdata_csv_dir().is_none());
+        assert!(settings.http.cors_allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn http_cors_allowed_origins_parses_toml_array_and_csv_and_validates() {
+        let toml_array = r#"
+            [server]
+            port = 3000
+
+            [http]
+            cors_allowed_origins = [" https://alteredcore.com ", "http://localhost:5173", ""]
+
+            [index]
+            source = "disk"
+            path = "./index"
+
+            [index.reload]
+            enabled = false
+        "#;
+        let settings: Settings = config::Config::builder()
+            .add_source(config::File::from_str(toml_array, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            settings.http.cors_allowed_origins,
+            vec!["https://alteredcore.com", "http://localhost:5173"]
+        );
+        validate_settings(&settings).expect("valid origins");
+
+        let toml_csv = r#"
+            [server]
+            port = 3000
+
+            [http]
+            cors_allowed_origins = "https://a.example, https://b.example:8443"
+
+            [index]
+            source = "disk"
+            path = "./index"
+
+            [index.reload]
+            enabled = false
+        "#;
+        let csv_settings: Settings = config::Config::builder()
+            .add_source(config::File::from_str(toml_csv, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            csv_settings.http.cors_allowed_origins,
+            vec!["https://a.example", "https://b.example:8443"]
+        );
+        validate_settings(&csv_settings).expect("valid csv origins");
+
+        let empty_csv = r#"
+            [server]
+            port = 3000
+
+            [http]
+            cors_allowed_origins = "  , "
+
+            [index]
+            source = "disk"
+            path = "./index"
+
+            [index.reload]
+            enabled = false
+        "#;
+        let empty_settings: Settings = config::Config::builder()
+            .add_source(config::File::from_str(empty_csv, config::FileFormat::Toml))
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert!(empty_settings.http.cors_allowed_origins.is_empty());
+
+        let env_map = std::collections::HashMap::from([(
+            "HTTP__CORS_ALLOWED_ORIGINS".to_string(),
+            "https://env-a.example, http://localhost:4200".to_string(),
+        )]);
+        let base_toml = r#"
+            [server]
+            port = 3000
+
+            [http]
+            cors_allowed_origins = []
+
+            [index]
+            source = "disk"
+            path = "./index"
+
+            [index.reload]
+            enabled = false
+        "#;
+        let env_settings: Settings = config::Config::builder()
+            .add_source(config::File::from_str(base_toml, config::FileFormat::Toml))
+            .add_source(
+                config::Environment::default()
+                    .separator("__")
+                    .source(Some(env_map)),
+            )
+            .build()
+            .unwrap()
+            .try_deserialize()
+            .unwrap();
+        assert_eq!(
+            env_settings.http.cors_allowed_origins,
+            vec!["https://env-a.example", "http://localhost:4200"]
+        );
+        validate_settings(&env_settings).expect("valid env csv origins");
+
+        for bad in [
+            "*",
+            "https://example.com/",
+            "https://example.com/path",
+            "ftp://example.com",
+            "not-a-url",
+        ] {
+            let err = validate_http(&HttpSettings {
+                cors_allowed_origins: vec![bad.to_string()],
+            });
+            assert!(err.is_err(), "expected {bad:?} to be rejected");
+        }
     }
 
     #[test]
@@ -478,7 +674,7 @@ mod tests {
             enabled: true,
             interval_secs: Some(30),
         };
-        assert_eq!(validate_reload(&reload).unwrap(), ());
+        validate_reload(&reload).unwrap();
         assert_eq!(reload.interval_secs().unwrap(), 30);
     }
 }

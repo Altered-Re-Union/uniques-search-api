@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: Rust 1.86 (check, test, clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Matches Dockerfile's rust:1.86-bookworm MSRV pin (prevents Rust 1.88+ let-chains).
+      - uses: dtolnay/rust-toolchain@1.86.0
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check (warnings denied)
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Cargo test (warnings denied)
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: cargo test --workspace --locked
+
+      - name: Cargo clippy (Rust 1.86)
+        run: cargo clippy --workspace --all-targets --locked
+
+  formats:
+    name: Validate formats/*.json
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate format manifest and definitions
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          root = Path("formats")
+          manifest_path = root / "manifest.json"
+          raw_manifest = manifest_path.read_text(encoding="utf-8")
+          assert "\t" not in raw_manifest, "formats/manifest.json contains literal tabs"
+          manifest = json.loads(raw_manifest)
+          assert isinstance(manifest, list), "formats/manifest.json must be a JSON array"
+
+          seen_ids = set()
+          for entry in manifest:
+              fid = entry["id"]
+              assert fid not in seen_ids, f"duplicate format id: {fid}"
+              seen_ids.add(fid)
+              rel = Path(entry["path"])
+              assert not rel.is_absolute() and ".." not in rel.parts, f"invalid path: {rel}"
+              target = root / rel
+              assert target.is_file(), f"missing format file: {target}"
+              data = json.loads(target.read_text(encoding="utf-8"))
+              assert data["id"] == fid, f"{target}: id mismatch ({data['id']} != {fid})"
+              assert data["version"] == entry["version"], f"{target}: version mismatch"
+
+          for path in sorted(root.glob("*.json")):
+              json.loads(path.read_text(encoding="utf-8"))
+          print(f"Validated {len(manifest)} format manifest entries cleanly.")
+          PY
+
+  demo-ui:
+    name: Demo UI (typecheck & build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: demo-ui/package-lock.json
+
+      - name: Install dependencies
+        working-directory: demo-ui
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: demo-ui
+        run: |
+          npx tsc -p tsconfig.app.json --noEmit
+          npx tsc -p tsconfig.node.json --noEmit
+
+      - name: Build
+        working-directory: demo-ui
+        run: npm run build

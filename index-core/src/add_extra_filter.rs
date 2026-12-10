@@ -4,16 +4,10 @@ use crate::extra_catalog::{
     EXTRA_DIR,
 };
 use crate::refs_bitmap::{build_bitmap_from_refs_file, validate_bitmap_span};
+use crate::schema::IndexManifest;
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-#[derive(Debug, Deserialize)]
-struct IndexManifest {
-    set: String,
-    total_bit_span: u32,
-}
 
 #[derive(Debug, Clone)]
 pub struct AddExtraFilterOptions {

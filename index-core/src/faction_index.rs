@@ -1,7 +1,7 @@
 use crate::compact::CompactCardFields;
-use anyhow::{Context, Result};
+use crate::roar_io::write_roar_if_nonempty;
+use anyhow::Result;
 use roaring::RoaringBitmap;
-use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -67,7 +67,7 @@ impl FactionIndexBuilder {
             Some(faction) => {
                 self.buckets
                     .entry(faction)
-                    .or_insert_with(RoaringBitmap::new)
+                    .or_default()
                     .insert(card_index);
             }
             None => self.unknown_count += 1,
@@ -88,22 +88,15 @@ pub struct FactionIndex {
 }
 
 impl FactionIndex {
-    /// Write non-empty faction bitmaps as `factions/{REFERENCE}.roar`.
+    /// Write non-empty faction bitmaps as `factions/{REFERENCE}.roar`, removing stale files for
+    /// factions absent on an in-place rebuild.
     pub fn write_dir(&self, factions_root: &Path) -> Result<()> {
         fs::create_dir_all(factions_root)?;
+        let empty = RoaringBitmap::new();
         for faction in Faction::ALL {
-            let Some(bitmap) = self.buckets.get(&faction) else {
-                continue;
-            };
-            if bitmap.is_empty() {
-                continue;
-            }
+            let bitmap = self.buckets.get(&faction).unwrap_or(&empty);
             let path = factions_root.join(format!("{}.roar", faction.reference()));
-            let mut bytes = Vec::new();
-            bitmap
-                .serialize_into(&mut bytes)
-                .with_context(|| format!("serialize faction {}", faction.reference()))?;
-            fs::write(&path, bytes)?;
+            write_roar_if_nonempty(&path, bitmap)?;
         }
         Ok(())
     }
@@ -140,20 +133,4 @@ impl FactionIndex {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct FactionsSummary {
-    pub version: u32,
-    pub set: String,
-    pub total_cards_indexed: u32,
-    pub source: String,
-    pub factions: Vec<FactionSummary>,
-    pub unknown_count: u64,
-    pub bitmap_dir: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct FactionSummary {
-    pub reference: String,
-    pub card_count: u64,
-    pub bitmap_file: String,
-}
+pub use crate::schema::{FactionSummary, FactionsSummary};

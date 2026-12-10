@@ -2,11 +2,11 @@ export type EffectSlot = {
   t: string;
   c: string;
   o: string;
-  /** How many main-effect lines (M1/M2/M3) must match; sent as `effect[N][matchCount]`. */
+  /** How many main-effect lines (M1/M2/M3/M4) must match; sent as `effect[N][matchCount]`. */
   matchCount: MatchCount;
 };
 
-export type MatchCount = 1 | 2 | 3;
+export type MatchCount = 1 | 2 | 3 | 4;
 
 export const EMPTY_EFFECT_SLOT: EffectSlot = {
   t: '',
@@ -21,6 +21,9 @@ export type EffectCatalogItem = {
   text: Record<string, string>;
   isEcho?: boolean;
   isMain?: boolean;
+  duplicatedIdGd?: number[];
+  spellOnly?: boolean;
+  cardTypes?: string[];
 };
 
 export type EffectsCatalogResponse = {
@@ -63,7 +66,11 @@ export const FACTIONS = ['AX', 'BR', 'LY', 'MU', 'OR', 'YZ'] as const;
 
 export type FactionCode = (typeof FACTIONS)[number];
 
-/** Source set codes for merged ALL_SETS index (merge `--sets` order). */
+/**
+ * Source set codes for merged ALL_SETS unique index (merge `--sets` order).
+ * Note: `FUGUE` is intentionally omitted until unique `FUGUE` cards exist in the
+ * unique catalog (passing an absent set code to `/api/v2/cards` returns `400`).
+ */
 export const SOURCE_SETS = [
   'COREKS',
   'CORE',
@@ -113,10 +120,24 @@ export type CardSubType = {
   name: Record<string, string>;
 };
 
+export type CardAbilityElementV2 = {
+  idGd: number;
+  text: Record<string, string>;
+};
+
+export type CardAbilityV2 = {
+  kind: 'main' | 'echo';
+  line: number;
+  trigger: CardAbilityElementV2 | null;
+  condition: CardAbilityElementV2 | null;
+  output: CardAbilityElementV2 | null;
+};
+
 export type CardV2 = {
   reference: string;
   name: Record<string, string>;
   artist: string;
+  artists?: string[];
   set: CardSet;
   cardSubTypes: CardSubType[];
   mainCost: number;
@@ -131,6 +152,7 @@ export type CardV2 = {
    * data for that family. */
   collectorNumber?: string;
   debug_bga_trigram?: string;
+  abilities?: CardAbilityV2[];
 };
 
 export type FamilyMatchV2 = {

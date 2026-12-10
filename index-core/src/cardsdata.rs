@@ -1,11 +1,8 @@
-//! Adapter from CardsData's exported CSVs to the existing [`CardJson`] shape.
+//! Adapter from CardsData's exported CSVs to the existing [`CardJson`] shape for unique prints.
 //!
-//! Scope: unique prints only (see [`cli-indexer/plans/15-cardsdata-csv-ingestion.md`]). Builds a
-//! [`CardJson`] value per print **in memory** and hands it to the unchanged `CatalogBuilder` /
-//! `compact_fields_from_card` pipeline — no JSON is ever written to disk (see decision D2 in
-//! `docs/non-unique-refonte-decisions.md`).
-//!
-//! [`cli-indexer/plans/15-cardsdata-csv-ingestion.md`]: https://github.com/Altered-Re-Union/uniques-search-api/blob/main/cli-indexer/plans/15-cardsdata-csv-ingestion.md
+//! Builds a [`CardJson`] value per print **in memory** and hands it to the unchanged
+//! `CatalogBuilder` / `compact_fields_from_card` pipeline — no JSON is ever written to disk
+//! (see `docs/architecture.md`).
 
 use crate::card::{
     CardEffect, CardEffectDisplay, CardEffectElement, CardElement, CardElementType, CardJson,
@@ -24,9 +21,8 @@ const LOCALES: [&str; 5] = ["en_US", "fr_FR", "es_ES", "de_DE", "it_IT"];
 
 #[derive(Debug, Deserialize)]
 struct CardFamilyRow {
-    // `CardTypeReference` is intentionally not read here: `CardJson` has no slot for it today.
-    // Surfacing card type (needed so e.g. non-CHARACTER filters can skip the unique branch
-    // entirely, see D4) is Lot 5 scope, not this ingestion slice.
+    // `CardTypeReference` is not read here: unique cards are always `CHARACTER`, and shared
+    // family card types are written to `families.json` via `family_catalog.rs`.
     #[serde(rename = "Id")]
     id: i64,
     #[serde(rename = "Name_en_US")]
@@ -318,7 +314,8 @@ impl CardsDataSet {
     ///
     /// When `TriggerId` is absent (or its fragment `Slot` is empty), we classify the row as
     /// `ECHO_EFFECT` if any referenced fragment explicitly has `Slot == "ECHO_EFFECT"` or starts
-    /// with `{D}` / `#{D}` (matching `nonunique.rs`), and `MAIN_EFFECT` otherwise.
+    /// with a Rules 5.0 support symbol (`{D}`/`#{D}`/`{I}`/`#{I}`, matching `nonunique.rs`), and
+    /// `MAIN_EFFECT` otherwise.
     fn effect_rows_for_slot(
         &self,
         unique_print_id: i64,
@@ -359,11 +356,8 @@ impl CardsDataSet {
             .flatten()
             .any(|id| {
                 self.effect_fragments.get(&id).is_some_and(|f| {
-                    if f.slot == "ECHO_EFFECT" {
-                        return true;
-                    }
-                    let trimmed = f.text_en_us.trim_start();
-                    trimmed.starts_with("{D}") || trimmed.starts_with("#{D}")
+                    f.slot == "ECHO_EFFECT"
+                        || crate::effect_text::starts_with_support_symbol(&f.text_en_us)
                 })
             })
     }
@@ -377,9 +371,13 @@ impl CardsDataSet {
         if rows.is_empty() {
             return Ok(None);
         }
-        // Mirrors `compact_fields_from_card`: MAIN_EFFECT keeps at most 3 displays (M1/M2/M3);
+        // Mirrors `compact_fields_from_card`: MAIN_EFFECT keeps at most 4 displays (M1/M2/M3/M4);
         // ECHO_EFFECT has no such cap there (first non-zero trigger/condition/output wins).
-        let take = if slot == "MAIN_EFFECT" { 3 } else { rows.len() };
+        let take = if slot == "MAIN_EFFECT" {
+            crate::compact::MAIN_EFFECT_COUNT
+        } else {
+            rows.len()
+        };
         let mut displays = Vec::with_capacity(take.min(rows.len()));
         for row in rows.into_iter().take(take) {
             displays.push(CardEffectDisplay {

@@ -1,19 +1,17 @@
-//! Standalone non-unique card index: CSV ingestion, compact records, and bitmaps.
+//! Non-unique card index: CSV ingestion, compact records, JSON metadata, and Roaring bitmaps.
 //!
-//! First slice per [`cli-indexer/plans/16-nonunique-index.md`]: faction, rarity, product,
-//! serialization, and the 5 stats shared with uniques. Extended (see
-//! `docs/non-unique-refonte-decisions.md`) with set/edition, card type, subtypes, and
-//! banned/errated/suspended status — all resolved via a `CardFamilyId` join against
-//! `CardFamilies.csv`/`CardFamilySubTypes.csv`. Still no effect search, no `PERMANENT`/`RESERVE`
-//! stats — see the plan for what's deferred and why.
+//! Indexes faction (including neutral `NE`), rarity, product, serialization, the 5 numeric stats
+//! shared with uniques, cost relations, set/edition, card type, subtypes, families, keywords,
+//! structured positive-`idGd` effect bitmaps, and banned/errated/suspended status — resolved via
+//! `CardFamilyId` and `EffectFragments` joins against CardsData CSVs (see `docs/architecture.md`).
+//! Hero `PERMANENT` / `RESERVE` capacities are carried in `prints.json` (`NonUniquePrintMeta`)
+//! without dedicated stat bitmaps.
 //!
 //! Unlike uniques, a non-unique print isn't a numbered instance within a family span — each row is
 //! its own print, addressed by its position (`print_index`) in a flat, sorted list. So this module
 //! has no `CatalogBuilder`-equivalent bit-span logic, and no `CardJson` detour either: CSV rows go
 //! straight to [`CompactNonUniqueFields`] (family-level facets like type/subtypes are resolved into
 //! bitmaps directly at build time, not carried in the compact per-print record).
-//!
-//! [`cli-indexer/plans/16-nonunique-index.md`]: https://github.com/Altered-Re-Union/uniques-search-api/blob/main/cli-indexer/plans/16-nonunique-index.md
 
 use crate::csv_util::read_all;
 use anyhow::{Context, Result};
@@ -25,35 +23,22 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VALUE_BUCKETS: usize = 16;
+const STAT_NAMES: [&str; 5] = [
+    "main_cost",
+    "recall_cost",
+    "mountain_power",
+    "ocean_power",
+    "forest_power",
+];
 const LOCALES: [&str; 5] = ["en_US", "fr_FR", "es_ES", "de_DE", "it_IT"];
+const IDGD_TRIGGER_ABSENT: u32 = 23;
+const IDGD_CONDITION_ABSENT: u32 = 191;
 
-/// Canonicalize `EffectFragments.KeywordReference` variants (`FLEETING_CHAR` -> `FLEETING`,
-/// `RESUPPLIES` / `RESUPPLY_INF` / `EXHAUSTED_RESUPPLY` -> `RESUPPLY`, etc.) so keyword filtering
-/// matches what users pick in the UI filter panel.
-pub fn canonical_keyword(raw: &str) -> Option<String> {
-    let k = raw.trim().to_ascii_uppercase();
-    if k.is_empty() || k == "BB" {
-        return None;
-    }
-    let mapped = match k.as_str() {
-        s if s.starts_with("ANCHORED") => "ANCHORED",
-        s if s.starts_with("ASLEEP") => "ASLEEP",
-        s if s.starts_with("ASCEND") || s == "DUE_TO_ASCENSION" => "ASCEND",
-        s if s.starts_with("BOOSTED") => "BOOSTED",
-        s if s.starts_with("COOLDOWN") => "COOLDOWN",
-        s if s.starts_with("DEFENDER") => "DEFENDER",
-        s if s.starts_with("ETERNAL") => "ETERNAL",
-        s if s.starts_with("FLEETING") => "FLEETING",
-        s if s.starts_with("GIGANTIC") => "GIGANTIC",
-        s if s.starts_with("RESUPPL") || s.starts_with("EXHAUSTED_RESUPPL") => "RESUPPLY",
-        s if s.starts_with("SABOTAGE") => "SABOTAGE",
-        s if s.starts_with("SCOUT") => "SCOUT",
-        s if s.starts_with("SEASONED") => "SEASONED",
-        s if s.starts_with("TOUGH") => "TOUGH",
-        other => other,
-    };
-    Some(mapped.to_string())
-}
+pub use crate::effect_text::{
+    canonical_keyword, expand_keyword_tokens, expand_keyword_tokens_bracketed, is_empty_sentinel,
+    is_pure_reminder_text, starts_with_support_symbol, strip_trailing_reminder, EffectElementType,
+};
+use crate::roar_io::write_roar_if_nonempty;
 
 /// Map `RarityReference` to an on-disk code (`0` = unknown/unmapped). `U` (Unique) isn't expected
 /// on a non-unique row but isn't rejected here either — see `load_nonunique_prints`.
@@ -78,7 +63,7 @@ pub fn rarity_reference_from_code(code: u8) -> Option<&'static str> {
 }
 
 /// Map `ProductReference` to an on-disk code (`0` = unknown/unmapped). This is also where
-/// "alt-art" already lives (`A`) — see decision D4, no separate alt-art flag needed.
+/// "alt-art" already lives (`A`), so no separate alt-art flag is needed.
 fn product_code_from_reference(reference: &str) -> u8 {
     match reference {
         "B" => 1,
@@ -235,7 +220,69 @@ impl NonUniqueCatalog {
     }
 }
 
-// --- Bitmaps: faction / rarity / product / serialized / stats ---
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NonUniqueAbilityLine {
+    pub is_echo: bool,
+    /// 1-based line number within `main` (`1..=N`) or `echo` (always `1`).
+    pub line: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u32>,
+}
+
+/// One positive `IdGd` fragment referenced by at least one non-unique print.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NonUniqueIdGdEntry {
+    pub id_gd: u32,
+    /// `"TRIGGER"`, `"CONDITION"`, or `"OUTPUT"`.
+    pub element_type: String,
+    pub translations: BTreeMap<String, String>,
+    pub is_main: bool,
+    pub is_echo: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub main_lines: Vec<u8>,
+    /// True when every non-unique print referencing this fragment is a `SPELL`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spell_only: bool,
+    /// Distinct card type references (e.g. `CHARACTER`, `SPELL`, `LANDMARK_PERMANENT`) of
+    /// non-unique prints carrying this fragment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub card_types: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct IdGdMeta {
+    is_main: bool,
+    is_echo: bool,
+    main_lines: BTreeSet<u8>,
+    has_non_spell: bool,
+    card_types: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NonUniqueLineKey {
+    Main(u8),
+    Echo,
+}
+
+impl NonUniqueLineKey {
+    pub fn suffix(self) -> String {
+        match self {
+            Self::Main(n) => format!("m{n}"),
+            Self::Echo => "ec".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NonUniqueIdGdCatalog {
+    pub entries: Vec<NonUniqueIdGdEntry>,
+}
+
+// --- Bitmaps: faction / rarity / product / serialized / stats / id_gd ---
 
 #[derive(Debug, Default)]
 pub struct NonUniqueIndexBuilder {
@@ -256,6 +303,9 @@ pub struct NonUniqueIndexBuilder {
     banned: RoaringBitmap,
     errated: RoaringBitmap,
     suspended: RoaringBitmap,
+    id_gd_whole: BTreeMap<u32, RoaringBitmap>,
+    id_gd_per_line: BTreeMap<(u32, NonUniqueLineKey), RoaringBitmap>,
+    id_gd_meta: BTreeMap<u32, IdGdMeta>,
 }
 
 impl NonUniqueIndexBuilder {
@@ -302,16 +352,20 @@ impl NonUniqueIndexBuilder {
         }
 
         if let (Some(mc), Some(rc)) = (record.main_cost, record.recall_cost) {
-            if mc == rc {
-                self.cost_equal.insert(print_index);
-            } else if mc > rc {
-                self.cost_main_higher.insert(print_index);
-            } else {
-                self.cost_recall_higher.insert(print_index);
+            match mc.cmp(&rc) {
+                std::cmp::Ordering::Equal => {
+                    self.cost_equal.insert(print_index);
+                }
+                std::cmp::Ordering::Greater => {
+                    self.cost_main_higher.insert(print_index);
+                }
+                std::cmp::Ordering::Less => {
+                    self.cost_recall_higher.insert(print_index);
+                }
             }
         }
 
-        if record.main_effect.is_empty() && record.echo_effect.is_empty() {
+        if !record.has_non_reminder_effect {
             self.has_no_effect.insert(print_index);
         }
 
@@ -352,6 +406,42 @@ impl NonUniqueIndexBuilder {
         if record.is_suspended {
             self.suspended.insert(print_index);
         }
+
+        for ability in &record.abilities {
+            let line_key = if ability.is_echo {
+                NonUniqueLineKey::Echo
+            } else {
+                NonUniqueLineKey::Main(ability.line)
+            };
+            for id in [ability.trigger, ability.condition, ability.output]
+                .into_iter()
+                .flatten()
+            {
+                self.id_gd_whole
+                    .entry(id)
+                    .or_default()
+                    .insert(print_index);
+                self.id_gd_per_line
+                    .entry((id, line_key))
+                    .or_default()
+                    .insert(print_index);
+                let meta = self.id_gd_meta.entry(id).or_default();
+                if ability.is_echo {
+                    meta.is_echo = true;
+                } else {
+                    meta.is_main = true;
+                    meta.main_lines.insert(ability.line);
+                }
+                if record.card_type.as_deref() != Some("SPELL") {
+                    meta.has_non_spell = true;
+                }
+                if let Some(ct) = record.card_type.as_deref() {
+                    if !ct.is_empty() {
+                        meta.card_types.insert(ct.to_string());
+                    }
+                }
+            }
+        }
     }
 
     pub fn into_index(self) -> NonUniqueIndex {
@@ -373,6 +463,9 @@ impl NonUniqueIndexBuilder {
             banned: self.banned,
             errated: self.errated,
             suspended: self.suspended,
+            id_gd_whole: self.id_gd_whole,
+            id_gd_per_line: self.id_gd_per_line,
+            id_gd_meta: self.id_gd_meta,
         }
     }
 }
@@ -395,6 +488,9 @@ pub struct NonUniqueIndex {
     banned: RoaringBitmap,
     errated: RoaringBitmap,
     suspended: RoaringBitmap,
+    id_gd_whole: BTreeMap<u32, RoaringBitmap>,
+    id_gd_per_line: BTreeMap<(u32, NonUniqueLineKey), RoaringBitmap>,
+    id_gd_meta: BTreeMap<u32, IdGdMeta>,
 }
 
 impl NonUniqueIndex {
@@ -405,11 +501,9 @@ impl NonUniqueIndex {
         fs::create_dir_all(&nonunique_root)?;
 
         let factions_dir = nonunique_root.join("factions");
-        fs::create_dir_all(&factions_dir)?;
+        clear_roar_files(&factions_dir)?;
         for (reference, bitmap) in &self.faction {
-            if !bitmap.is_empty() {
-                write_single_bitmap(&factions_dir.join(format!("{reference}.roar")), bitmap)?;
-            }
+            write_roar_if_nonempty(&factions_dir.join(format!("{reference}.roar")), bitmap)?;
         }
         write_coded_bitmaps(
             &nonunique_root.join("rarity"),
@@ -428,52 +522,105 @@ impl NonUniqueIndex {
         write_named_bitmaps(&nonunique_root.join("family"), &self.family)?;
         write_named_bitmaps(&nonunique_root.join("keywords"), &self.keywords)?;
 
-        write_single_bitmap(&nonunique_root.join("serialized.roar"), &self.serialized)?;
-        write_single_bitmap(&nonunique_root.join("has_no_effect.roar"), &self.has_no_effect)?;
+        write_roar_if_nonempty(&nonunique_root.join("serialized.roar"), &self.serialized)?;
+        write_roar_if_nonempty(&nonunique_root.join("has_no_effect.roar"), &self.has_no_effect)?;
 
         let cost_rel_root = nonunique_root.join("cost_relations");
         fs::create_dir_all(&cost_rel_root)?;
-        write_single_bitmap(&cost_rel_root.join("equal.roar"), &self.cost_equal)?;
-        write_single_bitmap(&cost_rel_root.join("main_higher.roar"), &self.cost_main_higher)?;
-        write_single_bitmap(&cost_rel_root.join("recall_higher.roar"), &self.cost_recall_higher)?;
+        write_roar_if_nonempty(&cost_rel_root.join("equal.roar"), &self.cost_equal)?;
+        write_roar_if_nonempty(&cost_rel_root.join("main_higher.roar"), &self.cost_main_higher)?;
+        write_roar_if_nonempty(&cost_rel_root.join("recall_higher.roar"), &self.cost_recall_higher)?;
 
         let status_root = nonunique_root.join("status");
         fs::create_dir_all(&status_root)?;
-        write_single_bitmap(&status_root.join("banned.roar"), &self.banned)?;
-        write_single_bitmap(&status_root.join("errated.roar"), &self.errated)?;
-        write_single_bitmap(&status_root.join("suspended.roar"), &self.suspended)?;
+        write_roar_if_nonempty(&status_root.join("banned.roar"), &self.banned)?;
+        write_roar_if_nonempty(&status_root.join("errated.roar"), &self.errated)?;
+        write_roar_if_nonempty(&status_root.join("suspended.roar"), &self.suspended)?;
 
         let stats_root = nonunique_root.join("stats");
         fs::create_dir_all(&stats_root)?;
-        for (name, buckets) in &self.stats {
+        for name in STAT_NAMES {
             let field_dir = stats_root.join(name);
-            fs::create_dir_all(&field_dir)?;
-            for (value, bitmap) in buckets.iter().enumerate() {
-                if bitmap.is_empty() {
-                    continue;
+            clear_roar_files(&field_dir)?;
+            if let Some(buckets) = self.stats.get(name) {
+                for (value, bitmap) in buckets.iter().enumerate() {
+                    write_roar_if_nonempty(&field_dir.join(format!("{value:02}.roar")), bitmap)?;
                 }
-                let path = field_dir.join(format!("{value:02}.roar"));
-                let mut bytes = Vec::new();
-                bitmap
-                    .serialize_into(&mut bytes)
-                    .with_context(|| format!("serialize {name} value {value}"))?;
-                fs::write(&path, bytes)?;
+            }
+        }
+
+        let id_gd_dir = nonunique_root.join("id_gd");
+        if id_gd_dir.exists() {
+            fs::remove_dir_all(&id_gd_dir)?;
+        }
+        if !self.id_gd_whole.is_empty() {
+            fs::create_dir_all(&id_gd_dir)?;
+            for (id_gd, bitmap) in &self.id_gd_whole {
+                write_roar_if_nonempty(&id_gd_dir.join(format!("{id_gd}.roar")), bitmap)?;
+            }
+            for ((id_gd, line_key), bitmap) in &self.id_gd_per_line {
+                write_roar_if_nonempty(&id_gd_dir.join(format!("{id_gd}_{}.roar", line_key.suffix())), bitmap)?;
             }
         }
 
         Ok(())
     }
+
+    pub fn build_idgd_catalog(
+        &self,
+        fragments: &BTreeMap<i64, EffectFragmentTextRow>,
+    ) -> NonUniqueIdGdCatalog {
+        let mut entries = Vec::with_capacity(self.id_gd_meta.len());
+        for (&id_gd, meta) in &self.id_gd_meta {
+            let Some(frag) = fragments.get(&(id_gd as i64)) else {
+                eprintln!(
+                    "warning: non-unique idGd {id_gd} missing from EffectFragments.csv; omitting from nonunique/idgd_catalog.json"
+                );
+                continue;
+            };
+            let parsed_type = EffectElementType::parse(&frag.fragment_type);
+            let element_type = match parsed_type {
+                Some(t) => t.as_str().to_string(),
+                None => {
+                    let trimmed = frag.fragment_type.trim();
+                    if trimmed.is_empty() {
+                        EffectElementType::Output.as_str().to_string()
+                    } else {
+                        trimmed.to_ascii_uppercase()
+                    }
+                }
+            };
+            let mut translations = BTreeMap::new();
+            for locale in LOCALES {
+                let raw = fragment_text_for_locale(frag, locale);
+                if !raw.is_empty() && !crate::effect_text::is_empty_sentinel(raw) {
+                    translations.insert(locale.to_string(), raw.to_string());
+                }
+            }
+            entries.push(NonUniqueIdGdEntry {
+                id_gd,
+                element_type,
+                translations,
+                is_main: meta.is_main,
+                is_echo: meta.is_echo,
+                main_lines: meta.main_lines.iter().copied().collect(),
+                spell_only: !meta.has_non_spell,
+                card_types: meta.card_types.iter().cloned().collect(),
+            });
+        }
+        NonUniqueIdGdCatalog { entries }
+    }
 }
 
-fn write_single_bitmap(path: &Path, bitmap: &RoaringBitmap) -> Result<()> {
-    if bitmap.is_empty() {
-        return Ok(());
+fn clear_roar_files(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("roar") {
+            fs::remove_file(&path).with_context(|| format!("remove stale {}", path.display()))?;
+        }
     }
-    let mut bytes = Vec::new();
-    bitmap
-        .serialize_into(&mut bytes)
-        .with_context(|| format!("serialize {}", path.display()))?;
-    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+    Ok(())
 }
 
 /// Writes one `.roar` per non-empty entry, plus an `_index.json` array of the names that got a
@@ -481,13 +628,13 @@ fn write_single_bitmap(path: &Path, bitmap: &RoaringBitmap) -> Result<()> {
 /// with `has_file`), set/type/subtype are open-ended — a new set release adds new values — so the
 /// loader needs this list rather than guessing which files might exist.
 fn write_named_bitmaps(dir: &Path, bitmaps: &BTreeMap<String, RoaringBitmap>) -> Result<()> {
-    fs::create_dir_all(dir)?;
+    clear_roar_files(dir)?;
     let mut present: Vec<&str> = Vec::new();
     for (name, bitmap) in bitmaps {
         if bitmap.is_empty() {
             continue;
         }
-        write_single_bitmap(&dir.join(format!("{name}.roar")), bitmap)?;
+        write_roar_if_nonempty(&dir.join(format!("{name}.roar")), bitmap)?;
         present.push(name);
     }
     let index_json = serde_json::to_string_pretty(&present)?;
@@ -501,7 +648,7 @@ fn write_coded_bitmaps(
     buckets: &BTreeMap<u8, RoaringBitmap>,
     reference_from_code: fn(u8) -> Option<&'static str>,
 ) -> Result<()> {
-    fs::create_dir_all(dir)?;
+    clear_roar_files(dir)?;
     for (code, bitmap) in buckets {
         if bitmap.is_empty() {
             continue;
@@ -509,12 +656,7 @@ fn write_coded_bitmaps(
         let Some(reference) = reference_from_code(*code) else {
             continue;
         };
-        let path = dir.join(format!("{reference}.roar"));
-        let mut bytes = Vec::new();
-        bitmap
-            .serialize_into(&mut bytes)
-            .with_context(|| format!("serialize {reference}"))?;
-        fs::write(&path, bytes)?;
+        write_roar_if_nonempty(&dir.join(format!("{reference}.roar")), bitmap)?;
     }
     Ok(())
 }
@@ -604,6 +746,22 @@ struct CardTypeCsvRow {
 }
 
 #[derive(Debug, Deserialize)]
+struct CardSubTypeCsvRow {
+    #[serde(rename = "Reference")]
+    reference: String,
+    #[serde(rename = "Name_en_US", default)]
+    name_en_us: String,
+    #[serde(rename = "Name_fr_FR", default)]
+    name_fr_fr: String,
+    #[serde(rename = "Name_es_ES", default)]
+    name_es_es: String,
+    #[serde(rename = "Name_de_DE", default)]
+    name_de_de: String,
+    #[serde(rename = "Name_it_IT", default)]
+    name_it_it: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct KeywordCsvRow {
     #[serde(rename = "Reference")]
     reference: String,
@@ -627,14 +785,6 @@ struct CardFamilyTypeRow {
     card_type_reference: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct CardFamilySubTypeRow {
-    #[serde(rename = "CardFamilyId")]
-    card_family_id: i64,
-    #[serde(rename = "CardSubTypeReference")]
-    card_sub_type_reference: String,
-}
-
 /// One row of `NonUnique/<set>/PrintEffectFragments.csv` — same shape as the unique side's
 /// `UniquePrintEffectFragments.csv`, joined via the print's numeric `Id`.
 #[derive(Debug, Deserialize)]
@@ -651,11 +801,13 @@ struct PrintEffectFragmentRow {
     effect_id: Option<i64>,
 }
 
-/// Full text + keyword + slot row from shared `EffectFragments.csv`.
+/// Full text + type + keyword + slot row from shared `EffectFragments.csv`.
 #[derive(Debug, Deserialize)]
-struct EffectFragmentTextRow {
+pub struct EffectFragmentTextRow {
     #[serde(rename = "IdGd")]
     id_gd: i64,
+    #[serde(rename = "Type", default)]
+    fragment_type: String,
     #[serde(rename = "KeywordReference", default)]
     keyword_reference: String,
     #[serde(rename = "Slot", default)]
@@ -701,6 +853,11 @@ pub struct NonUniquePrintRecord {
     pub echo_effect: BTreeMap<String, String>,
     /// Locale -> space-joined combined text for full-text search.
     pub effect_text: BTreeMap<String, String>,
+    /// Structured positive-`idGd` ability lines (main + echo) for unified effect filtering & `CardV2.abilities`.
+    pub abilities: Vec<NonUniqueAbilityLine>,
+    /// True when the print has at least one non-reminder effect row (vanilla Tokens whose only
+    /// text is a parenthetical rules reminder have `has_non_reminder_effect == false`).
+    pub has_non_reminder_effect: bool,
 }
 
 /// Serializable per-print metadata stored at `nonunique/prints.json`, parallel to
@@ -746,6 +903,8 @@ pub struct NonUniquePrintMeta {
     pub main_effect: BTreeMap<String, String>,
     #[serde(default)]
     pub echo_effect: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abilities: Vec<NonUniqueAbilityLine>,
 }
 
 impl From<&NonUniquePrintRecord> for NonUniquePrintMeta {
@@ -777,6 +936,7 @@ impl From<&NonUniquePrintRecord> for NonUniquePrintMeta {
             reserve: r.reserve,
             main_effect: r.main_effect.clone(),
             echo_effect: r.echo_effect.clone(),
+            abilities: r.abilities.clone(),
         }
     }
 }
@@ -797,73 +957,63 @@ fn parse_optional_u8(raw: &str) -> Option<u8> {
     }
 }
 
-fn substitute_keywords(
-    raw: &str,
-    locale: &str,
-    keywords: &BTreeMap<String, KeywordCsvRow>,
-) -> String {
-    if !raw.contains('[') {
-        return raw.to_string();
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find(']') {
-            let token = &after_open[..close];
-            if let Some(kw) = keywords.get(token) {
-                let localized = match locale {
-                    "fr_FR" => &kw.display_web_fr_fr,
-                    "es_ES" => &kw.display_web_es_es,
-                    "de_DE" => &kw.display_web_de_de,
-                    "it_IT" => &kw.display_web_it_it,
-                    _ => &kw.display_web_en_us,
-                };
-                let replacement = if !localized.is_empty() {
-                    localized.as_str()
-                } else if !kw.display_web_en_us.is_empty() {
-                    kw.display_web_en_us.as_str()
-                } else {
-                    token
-                };
-                out.push_str(replacement);
-            } else {
-                out.push('[');
-                out.push_str(token);
-                out.push(']');
-            }
-            rest = &after_open[close + 1..];
-        } else {
-            out.push('[');
-            out.push_str(after_open);
-            rest = "";
-            break;
-        }
-    }
-    out.push_str(rest);
-    out
+/// Shared CardsData CSV referentials loaded ONCE per non-unique index build (eliminates
+/// N+2 redundant reads of `CardFamilies`, `CardFamilySubTypes`, `Artists`, `Sets`, `Keywords`,
+/// `EffectFragments`, and `CardTypes` when indexing 20+ sets).
+struct NonUniqueReferentials {
+    card_types: BTreeMap<i64, String>,
+    subtypes_by_family: BTreeMap<i64, Vec<String>>,
+    artists: BTreeMap<i64, String>,
+    sets: BTreeMap<String, String>,
+    keywords_map: BTreeMap<String, BTreeMap<String, String>>,
+    effect_texts: BTreeMap<i64, EffectFragmentTextRow>,
+    card_types_i18n: BTreeMap<String, BTreeMap<String, String>>,
+    subtypes_i18n: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-fn extract_bracket_keywords(raw: &str, out: &mut BTreeSet<String>) {
-    let mut rest = raw;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find(']') {
-            let token = &after[..close];
-            if !token.is_empty()
-                && token
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-            {
-                if let Some(canon) = canonical_keyword(token) {
-                    out.insert(canon);
-                }
-            }
-            rest = &after[close + 1..];
-        } else {
-            break;
-        }
+impl NonUniqueReferentials {
+    fn load(cardsdata_root: &Path) -> Result<Self> {
+        let csv_root = cardsdata_root.join("data").join("csv");
+
+        let card_types: BTreeMap<i64, String> =
+            read_all::<CardFamilyTypeRow>(&csv_root.join("CardFamilies.csv"))?
+                .into_iter()
+                .map(|r| (r.id, r.card_type_reference))
+                .collect();
+
+        let subtypes_by_family = crate::family_catalog::load_card_family_subtypes(&csv_root)?;
+
+        let artists: BTreeMap<i64, String> =
+            read_optional_all::<ArtistCsvRow>(&csv_root.join("Artists.csv"))?
+                .into_iter()
+                .map(|r| (r.id, r.nick_name))
+                .collect();
+
+        let sets: BTreeMap<String, String> =
+            read_optional_all::<SetCsvRow>(&csv_root.join("Sets.csv"))?
+                .into_iter()
+                .map(|r| (r.reference, r.name_en_us))
+                .collect();
+
+        let keywords_map = load_keywords_localized(&csv_root)?;
+        let effect_texts: BTreeMap<i64, EffectFragmentTextRow> =
+            read_all::<EffectFragmentTextRow>(&csv_root.join("EffectFragments.csv"))?
+                .into_iter()
+                .map(|r| (r.id_gd, r))
+                .collect();
+        let card_types_i18n = load_card_types_localized(&csv_root)?;
+        let subtypes_i18n = load_subtypes_localized(&csv_root)?;
+
+        Ok(Self {
+            card_types,
+            subtypes_by_family,
+            artists,
+            sets,
+            keywords_map,
+            effect_texts,
+            card_types_i18n,
+            subtypes_i18n,
+        })
     }
 }
 
@@ -873,50 +1023,16 @@ pub fn load_nonunique_prints(
     cardsdata_root: &Path,
     set: &str,
 ) -> Result<Vec<NonUniquePrintRecord>> {
+    let refs = NonUniqueReferentials::load(cardsdata_root)?;
+    load_nonunique_prints_with_refs(cardsdata_root, set, &refs)
+}
+
+fn load_nonunique_prints_with_refs(
+    cardsdata_root: &Path,
+    set: &str,
+    refs: &NonUniqueReferentials,
+) -> Result<Vec<NonUniquePrintRecord>> {
     let csv_root = cardsdata_root.join("data").join("csv");
-
-    let card_types: BTreeMap<i64, String> = read_all::<CardFamilyTypeRow>(
-        &csv_root.join("CardFamilies.csv"),
-    )?
-    .into_iter()
-    .map(|r| (r.id, r.card_type_reference))
-    .collect();
-
-    let mut subtypes_by_family: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    for row in read_all::<CardFamilySubTypeRow>(&csv_root.join("CardFamilySubTypes.csv"))? {
-        let norm = row.card_sub_type_reference.trim().to_ascii_uppercase();
-        if !norm.is_empty() {
-            let list = subtypes_by_family.entry(row.card_family_id).or_default();
-            if !list.contains(&norm) {
-                list.push(norm);
-            }
-        }
-    }
-
-    let artists: BTreeMap<i64, String> =
-        read_optional_all::<ArtistCsvRow>(&csv_root.join("Artists.csv"))?
-            .into_iter()
-            .map(|r| (r.id, r.nick_name))
-            .collect();
-
-    let sets: BTreeMap<String, String> =
-        read_optional_all::<SetCsvRow>(&csv_root.join("Sets.csv"))?
-            .into_iter()
-            .map(|r| (r.reference, r.name_en_us))
-            .collect();
-
-    let keywords_map: BTreeMap<String, KeywordCsvRow> =
-        read_optional_all::<KeywordCsvRow>(&csv_root.join("Keywords.csv"))?
-            .into_iter()
-            .map(|r| (r.reference.clone(), r))
-            .collect();
-
-    let effect_texts: BTreeMap<i64, EffectFragmentTextRow> =
-        read_all::<EffectFragmentTextRow>(&csv_root.join("EffectFragments.csv"))?
-            .into_iter()
-            .map(|r| (r.id_gd, r))
-            .collect();
-
     let set_dir = csv_root.join("NonUnique").join(set);
     let mut effect_rows_by_print: BTreeMap<i64, Vec<PrintEffectFragmentRow>> = BTreeMap::new();
     for row in read_all::<PrintEffectFragmentRow>(&set_dir.join("PrintEffectFragments.csv"))? {
@@ -938,7 +1054,7 @@ pub fn load_nonunique_prints(
         .map(|row| {
             let effects = effect_rows_by_print
                 .get(&row.id)
-                .map(|r| build_print_effects(r, &effect_texts, &keywords_map))
+                .map(|r| build_print_effects(r, &refs.effect_texts, &refs.keywords_map))
                 .unwrap_or_default();
             let main_cost = parse_optional_u8(&row.main_cost);
             let recall_cost = parse_optional_u8(&row.recall_cost);
@@ -949,9 +1065,10 @@ pub fn load_nonunique_prints(
             let reserve = parse_optional_u8(&row.reserve);
             let artist = row
                 .artist_id
-                .and_then(|id| artists.get(&id).cloned())
+                .and_then(|id| refs.artists.get(&id).cloned())
                 .unwrap_or_default();
-            let set_name = sets
+            let set_name = refs
+                .sets
                 .get(&row.set_reference)
                 .cloned()
                 .unwrap_or_else(|| row.set_reference.clone());
@@ -966,8 +1083,9 @@ pub fn load_nonunique_prints(
             };
 
             NonUniquePrintRecord {
-                card_type: card_types.get(&row.card_family_id).cloned(),
-                subtypes: subtypes_by_family
+                card_type: refs.card_types.get(&row.card_family_id).cloned(),
+                subtypes: refs
+                    .subtypes_by_family
                     .get(&row.card_family_id)
                     .cloned()
                     .unwrap_or_default(),
@@ -975,6 +1093,8 @@ pub fn load_nonunique_prints(
                 main_effect: effects.main_effect,
                 echo_effect: effects.echo_effect,
                 effect_text: effects.combined_text,
+                abilities: effects.abilities,
+                has_non_reminder_effect: effects.has_non_reminder_effect,
                 set_name,
                 set_code,
                 set_reference: row.set_reference.clone(),
@@ -1024,6 +1144,8 @@ struct BuiltPrintEffects {
     echo_effect: BTreeMap<String, String>,
     combined_text: BTreeMap<String, String>,
     keywords: Vec<String>,
+    abilities: Vec<NonUniqueAbilityLine>,
+    has_non_reminder_effect: bool,
 }
 
 fn fragment_text_for_locale<'a>(frag: &'a EffectFragmentTextRow, locale: &str) -> &'a str {
@@ -1036,21 +1158,29 @@ fn fragment_text_for_locale<'a>(frag: &'a EffectFragmentTextRow, locale: &str) -
     }
 }
 
+fn positive_id(id: Option<i64>) -> Option<u32> {
+    id.and_then(|v| (v > 0).then(|| u32::try_from(v).ok()).flatten())
+}
+
 fn build_print_effects(
     rows: &[PrintEffectFragmentRow],
     texts: &BTreeMap<i64, EffectFragmentTextRow>,
-    keywords_map: &BTreeMap<String, KeywordCsvRow>,
+    keywords_map: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> BuiltPrintEffects {
     let mut main_lines: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut echo_lines: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut combined_parts: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut kw_set: BTreeSet<String> = BTreeSet::new();
+    let mut abilities: Vec<NonUniqueAbilityLine> = Vec::new();
+    let mut main_line_idx: u8 = 0;
+    let mut has_non_reminder_effect = false;
 
     for row in rows {
         let trigger_slot = row
             .trigger_id
             .and_then(|id| texts.get(&id))
-            .map(|t| t.slot.as_str());
+            .map(|t| t.slot.trim())
+            .filter(|s| !s.is_empty());
 
         let ids: Vec<i64> = [row.trigger_id, row.condition_id, row.effect_id]
             .into_iter()
@@ -1058,17 +1188,57 @@ fn build_print_effects(
             .collect();
 
         // Check whether this row is an echo (support) ability: either explicit Trigger.Slot
-        // == ECHO_EFFECT, or an Effect starting with `{D}` / `#{D}`.
+        // == ECHO_EFFECT, or a fragment starting with a Rules 5.0 support symbol (`{D}`/`{I}`).
         let is_support_by_text = ids.iter().any(|id| {
-            texts.get(id).is_some_and(|f| {
-                let s = f.text_en_us.trim_start();
-                s.starts_with("{D}") || s.starts_with("#{D}")
-            })
+            texts
+                .get(id)
+                .is_some_and(|f| starts_with_support_symbol(&f.text_en_us))
         });
         let is_echo =
             trigger_slot == Some("ECHO_EFFECT") || (trigger_slot.is_none() && is_support_by_text);
         if is_echo {
             kw_set.insert("ECHO".to_string());
+        }
+
+        let pos_t = positive_id(row.trigger_id);
+        let pos_c = positive_id(row.condition_id);
+        let pos_o = positive_id(row.effect_id);
+        let trigger_absent =
+            row.trigger_id.is_none() || row.trigger_id == Some(IDGD_TRIGGER_ABSENT as i64);
+        let condition_absent =
+            row.condition_id.is_none() || row.condition_id == Some(IDGD_CONDITION_ABSENT as i64);
+        let is_pure_reminder = trigger_absent
+            && condition_absent
+            && row
+                .effect_id
+                .and_then(|id| texts.get(&id))
+                .is_some_and(|f| is_pure_reminder_text(&f.text_en_us));
+        if !is_pure_reminder && (pos_t.is_some() || pos_c.is_some() || pos_o.is_some()) {
+            let line = if is_echo {
+                1
+            } else {
+                main_line_idx = main_line_idx.saturating_add(1);
+                main_line_idx
+            };
+            abilities.push(NonUniqueAbilityLine {
+                is_echo,
+                line,
+                trigger: pos_t,
+                condition: pos_c,
+                output: pos_o,
+            });
+        }
+
+        for id in &ids {
+            if let Some(frag) = texts.get(id) {
+                if !frag.keyword_reference.is_empty() {
+                    if let Some(canon) = canonical_keyword(&frag.keyword_reference) {
+                        if canon != "ECHO" {
+                            kw_set.insert(canon);
+                        }
+                    }
+                }
+            }
         }
 
         for locale in LOCALES {
@@ -1077,23 +1247,25 @@ fn build_print_effects(
                 let Some(frag) = texts.get(id) else {
                     continue;
                 };
-                if !frag.keyword_reference.is_empty() {
-                    if let Some(canon) = canonical_keyword(&frag.keyword_reference) {
-                        kw_set.insert(canon);
-                    }
-                }
                 let raw_t = fragment_text_for_locale(frag, locale);
-                if raw_t.is_empty() {
+                if raw_t.is_empty() || is_empty_sentinel(raw_t) {
                     continue;
                 }
                 if locale == "en_US" {
-                    extract_bracket_keywords(raw_t, &mut kw_set);
+                    crate::effect_text::extract_canonical_keywords(raw_t, &mut kw_set);
                 }
-                let rendered = substitute_keywords(raw_t, locale, keywords_map);
-                combined_parts.entry(locale).or_default().push(rendered.clone());
-                row_parts.push(rendered);
+                let search_rendered = expand_keyword_tokens(raw_t, locale, keywords_map);
+                combined_parts
+                    .entry(locale)
+                    .or_default()
+                    .push(search_rendered);
+                let display_rendered = expand_keyword_tokens_bracketed(raw_t, locale, keywords_map);
+                row_parts.push(display_rendered);
             }
             if !row_parts.is_empty() {
+                if !is_pure_reminder {
+                    has_non_reminder_effect = true;
+                }
                 let joined = row_parts.join(" ");
                 if is_echo {
                     echo_lines.entry(locale).or_default().push(joined);
@@ -1118,6 +1290,8 @@ fn build_print_effects(
             .map(|(l, parts)| (l.to_string(), parts.join(" ")))
             .collect(),
         keywords: kw_set.into_iter().collect(),
+        abilities,
+        has_non_reminder_effect,
     }
 }
 
@@ -1144,16 +1318,74 @@ fn load_card_types_localized(
     Ok(out)
 }
 
+fn load_subtypes_localized(
+    csv_root: &Path,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let rows = read_optional_all::<CardSubTypeCsvRow>(&csv_root.join("CardSubTypes.csv"))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let key = row.reference.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            continue;
+        }
+        let mut names = BTreeMap::new();
+        for (locale, val) in [
+            ("en_US", &row.name_en_us),
+            ("fr_FR", &row.name_fr_fr),
+            ("es_ES", &row.name_es_es),
+            ("de_DE", &row.name_de_de),
+            ("it_IT", &row.name_it_it),
+        ] {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                names.insert(locale.to_string(), trimmed.to_string());
+            }
+        }
+        if !names.is_empty() {
+            out.insert(key, names);
+        }
+    }
+    Ok(out)
+}
+
+/// Load `Keywords.csv` into `keyword_ref -> locale -> display_text` (excluding empty displays such
+/// as `BB`) for persisting `nonunique/keywords.json` and localized effect-text search expansion.
+pub fn load_keywords_localized(
+    csv_root: &Path,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let rows = read_optional_all::<KeywordCsvRow>(&csv_root.join("Keywords.csv"))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let mut names = BTreeMap::new();
+        for (locale, val) in [
+            ("en_US", &row.display_web_en_us),
+            ("fr_FR", &row.display_web_fr_fr),
+            ("es_ES", &row.display_web_es_es),
+            ("de_DE", &row.display_web_de_de),
+            ("it_IT", &row.display_web_it_it),
+        ] {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                names.insert(locale.to_string(), trimmed.to_string());
+            }
+        }
+        if !names.is_empty() {
+            out.insert(row.reference, names);
+        }
+    }
+    Ok(out)
+}
+
 // --- Build orchestration ---
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NonUniqueManifest {
     pub version: u32,
     pub set: String,
     pub built_at_secs: u64,
     pub card_count: u32,
     /// Present only for a multi-set build — see `build_nonunique_index`'s doc comment.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sets: Option<Vec<String>>,
 }
 
@@ -1173,10 +1405,21 @@ pub fn build_nonunique_index(
     if sets.is_empty() {
         anyhow::bail!("build_nonunique_index requires at least one set");
     }
+    let mut seen_sets = BTreeSet::new();
+    for set in sets {
+        let trimmed = set.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--set must not contain empty set names");
+        }
+        if !seen_sets.insert(trimmed.to_ascii_uppercase()) {
+            anyhow::bail!("duplicate set in --set: {trimmed}");
+        }
+    }
 
+    let refs = NonUniqueReferentials::load(cardsdata_root)?;
     let mut records = Vec::new();
     for set in sets {
-        records.extend(load_nonunique_prints(cardsdata_root, set)?);
+        records.extend(load_nonunique_prints_with_refs(cardsdata_root, set, &refs)?);
     }
     records.sort_by(|a, b| (a.card_family_id, &a.reference).cmp(&(b.card_family_id, &b.reference)));
 
@@ -1215,7 +1458,19 @@ pub fn build_nonunique_index(
 
     catalog.save(&nonunique_out.join("catalog.json"))?;
     write_compact_records(&nonunique_out.join("cards.bin"), &compact_records)?;
-    index_builder.into_index().write_dir(&set_out)?;
+    let built_index = index_builder.into_index();
+    built_index.write_dir(&set_out)?;
+
+    let idgd_catalog_path = nonunique_out.join("idgd_catalog.json");
+    let idgd_catalog = built_index.build_idgd_catalog(&refs.effect_texts);
+    if !idgd_catalog.entries.is_empty() {
+        let idgd_json = serde_json::to_string(&idgd_catalog)?;
+        fs::write(&idgd_catalog_path, idgd_json)
+            .with_context(|| format!("write {}", idgd_catalog_path.display()))?;
+    } else if idgd_catalog_path.exists() {
+        fs::remove_file(&idgd_catalog_path)
+            .with_context(|| format!("remove stale {}", idgd_catalog_path.display()))?;
+    }
 
     let effect_text_json = serde_json::to_string(&effect_texts)?;
     fs::write(nonunique_out.join("effect_text.json"), effect_text_json)
@@ -1225,10 +1480,29 @@ pub fn build_nonunique_index(
     fs::write(nonunique_out.join("prints.json"), prints_json)
         .with_context(|| format!("write {}", nonunique_out.join("prints.json").display()))?;
 
-    let card_types_map = load_card_types_localized(&cardsdata_root.join("data").join("csv"))?;
-    let card_types_json = serde_json::to_string(&card_types_map)?;
+    let card_types_json = serde_json::to_string(&refs.card_types_i18n)?;
     fs::write(nonunique_out.join("card_types.json"), card_types_json)
         .with_context(|| format!("write {}", nonunique_out.join("card_types.json").display()))?;
+
+    let subtypes_path = nonunique_out.join("subtypes.json");
+    if !refs.subtypes_i18n.is_empty() {
+        let subtypes_json = serde_json::to_string(&refs.subtypes_i18n)?;
+        fs::write(&subtypes_path, subtypes_json)
+            .with_context(|| format!("write {}", subtypes_path.display()))?;
+    } else if subtypes_path.exists() {
+        fs::remove_file(&subtypes_path)
+            .with_context(|| format!("remove stale {}", subtypes_path.display()))?;
+    }
+
+    let keywords_path = nonunique_out.join("keywords.json");
+    if !refs.keywords_map.is_empty() {
+        let keywords_json = serde_json::to_string(&refs.keywords_map)?;
+        fs::write(&keywords_path, keywords_json)
+            .with_context(|| format!("write {}", keywords_path.display()))?;
+    } else if keywords_path.exists() {
+        fs::remove_file(&keywords_path)
+            .with_context(|| format!("remove stale {}", keywords_path.display()))?;
+    }
 
     let built_at_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1383,11 +1657,11 @@ mod tests {
         assert_eq!(prints[0].main_cost, None);
         assert_eq!(prints[0].permanent, Some(2));
         assert_eq!(prints[1].forest_power, Some(0));
-        assert_eq!(prints[1].main_effect.get("en_US").map(String::as_str), Some("Fleeting."));
+        assert_eq!(prints[1].main_effect.get("en_US").map(String::as_str), Some("[Fleeting]."));
         assert_eq!(prints[1].echo_effect.get("fr_FR").map(String::as_str), Some("{D} Texte soutien."));
         assert_eq!(prints[1].keywords, vec!["ECHO".to_string(), "FLEETING".to_string()]);
         assert_eq!(prints[2].faction, "NE");
-        assert!(prints[2].is_banned == false && prints[1].is_errated == true);
+        assert!(!prints[2].is_banned && prints[1].is_errated);
 
         let card_types_raw = fs::read_to_string(nu_dir.join("card_types.json")).unwrap();
         let card_types: BTreeMap<String, BTreeMap<String, String>> =
@@ -1396,5 +1670,235 @@ mod tests {
             card_types.get("HERO").and_then(|m| m.get("fr_FR")).map(String::as_str),
             Some("Heros")
         );
+
+        // XRP-006: nonunique/subtypes.json is exported from CardSubTypes.csv.
+        let subtypes_raw = fs::read_to_string(nu_dir.join("subtypes.json")).unwrap();
+        let subtypes: BTreeMap<String, BTreeMap<String, String>> =
+            serde_json::from_str(&subtypes_raw).unwrap();
+        assert_eq!(
+            subtypes
+                .get("HUMANKIND")
+                .and_then(|m| m.get("en_US"))
+                .map(String::as_str),
+            Some("Human")
+        );
+
+        // SA-016: duplicate or blank set codes are rejected cleanly.
+        assert!(build_nonunique_index(
+            &root,
+            &["CORE".to_string(), "core".to_string()],
+            &out_dir
+        )
+        .is_err());
+        assert!(build_nonunique_index(&root, &[" ".to_string()], &out_dir).is_err());
+
+        // SA-027: rebuilding clears stale stat .roar files even when a stat field becomes empty.
+        let stale_roar = nu_dir.join("stats/ocean_power/09.roar");
+        fs::create_dir_all(stale_roar.parent().unwrap()).unwrap();
+        fs::write(&stale_roar, b"stale").unwrap();
+        assert!(stale_roar.exists());
+        build_nonunique_index(&root, &["CORE".to_string()], &out_dir).unwrap();
+        assert!(!stale_roar.exists(), "stale stat .roar file must be cleaned on rebuild");
+    }
+
+    #[test]
+    fn echo_bracket_token_in_main_effect_does_not_add_support_echo_keyword() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cardsdata");
+        let csv_root = root.join("data").join("csv");
+        let set_dir = csv_root.join("NonUnique").join("CORE");
+        fs::create_dir_all(&set_dir).unwrap();
+        fs::write(
+            csv_root.join("Sets.csv"),
+            "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCORE,Core,Coeur,,,\n",
+        )
+        .unwrap();
+        fs::write(csv_root.join("Artists.csv"), "Id,NickName\n1,Artist\n").unwrap();
+        fs::write(
+            csv_root.join("CardTypes.csv"),
+            "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCHARACTER,Character,Personnage,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("CardFamilies.csv"),
+            "Id,Reference,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n1,F1,CHARACTER,Token Maker,Token Maker,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("CardFamilySubTypes.csv"),
+            "CardFamilyId,CardSubTypeReference\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("CardSubTypes.csv"),
+            "Reference,Name_en_US\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("Keywords.csv"),
+            "Reference,DisplayWeb_en_US,DisplayWeb_fr_FR,DisplayWeb_es_ES,DisplayWeb_de_DE,DisplayWeb_it_IT\nECHO,Echo,Echo,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("EffectFragments.csv"),
+            "IdGd,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n1886,ECHO,,Create my [ECHO] token.,Créez mon jeton [ECHO].,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("Factions.csv"),
+            "Reference,Name_en_US\nOR,Ordis\n",
+        )
+        .unwrap();
+        fs::write(
+            set_dir.join("NonUniquePrints.csv"),
+            "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n\
+1,ALT_CORE_B_OR_130_C,1,CORE,OR,C,B,0,1,BTG-130-C,2,2,2,2,2,,,0,0,0\n",
+        )
+        .unwrap();
+        fs::write(
+            set_dir.join("PrintEffectFragments.csv"),
+            "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n1,1886,1,,\n",
+        )
+        .unwrap();
+
+        let out_dir = tmp.path().join("out");
+        build_nonunique_index(&root, &["CORE".to_string()], &out_dir).unwrap();
+        let nu_dir = out_dir.join("CORE").join("nonunique");
+        let prints: Vec<NonUniquePrintMeta> =
+            serde_json::from_str(&fs::read_to_string(nu_dir.join("prints.json")).unwrap()).unwrap();
+        assert!(
+            !prints[0].keywords.iter().any(|k| k == "ECHO"),
+            "main effect referencing [ECHO] token must not populate synthetic ECHO keyword: {:?}",
+            prints[0].keywords
+        );
+        assert!(!nu_dir.join("keywords/ECHO.roar").exists());
+    }
+
+    #[test]
+    fn pure_and_trailing_reminder_helpers_distinguish_reminders_from_qualifiers() {
+        assert!(is_pure_reminder_text(
+            "(If I leave the Expedition zone, remove me from the game.)"
+        ));
+        assert!(is_pure_reminder_text(
+            "(An Anchored Character doesn't go to Reserve during Rest and loses Anchored.)"
+        ));
+        assert!(!is_pure_reminder_text(
+            "Target Character gains [ANCHORED]. (During Rest, it doesn't go to Reserve.)"
+        ));
+        assert!(!is_pure_reminder_text("Draw a card."));
+
+        assert_eq!(
+            strip_trailing_reminder(
+                "Target Character loses [FLEETING]. (Discard me from Reserve to do this.)"
+            ),
+            "Target Character loses [FLEETING]."
+        );
+        assert_eq!(
+            strip_trailing_reminder(
+                "Target Character gains [ANCHORED]. (At Rest, it doesn't go to Reserve)."
+            ),
+            "Target Character gains [ANCHORED]."
+        );
+        // Integrated qualifiers (period after closing paren, no sentence inside) stay intact.
+        assert_eq!(
+            strip_trailing_reminder(
+                "Put target Permanent in its owner's Mana zone (as an exhausted Mana Orb)."
+            ),
+            "Put target Permanent in its owner's Mana zone (as an exhausted Mana Orb)."
+        );
+        assert_eq!(
+            strip_trailing_reminder("Send target Character to Reserve, then exhaust it ({T})."),
+            "Send target Character to Reserve, then exhaust it ({T})."
+        );
+    }
+
+    #[test]
+    fn reminder_only_token_has_no_effect_and_passive_i_support_is_classified_as_echo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cardsdata");
+        let csv_root = root.join("data").join("csv");
+        let set_dir = csv_root.join("NonUnique").join("CORE");
+        fs::create_dir_all(&set_dir).unwrap();
+        fs::write(
+            csv_root.join("Sets.csv"),
+            "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCORE,Core,Coeur,,,\n",
+        )
+        .unwrap();
+        fs::write(csv_root.join("Artists.csv"), "Id,NickName\n1,Artist\n").unwrap();
+        fs::write(
+            csv_root.join("CardTypes.csv"),
+            "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n\
+TOKEN,Token,Jeton,,,\n\
+CHARACTER,Character,Personnage,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("CardFamilies.csv"),
+            "Id,Reference,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n\
+1,F1,TOKEN,Ordis Recruit,Recrue Ordis,,,\n\
+2,F2,CHARACTER,Support Mage,Mage Soutien,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("CardFamilySubTypes.csv"),
+            "CardFamilyId,CardSubTypeReference\n",
+        )
+        .unwrap();
+        fs::write(csv_root.join("CardSubTypes.csv"), "Reference,Name_en_US\n").unwrap();
+        fs::write(
+            csv_root.join("Keywords.csv"),
+            "Reference,DisplayWeb_en_US,DisplayWeb_fr_FR,DisplayWeb_es_ES,DisplayWeb_de_DE,DisplayWeb_it_IT\n\
+FLEETING,Fleeting,Fugace,,,\n",
+        )
+        .unwrap();
+        fs::write(csv_root.join("Factions.csv"), "Reference,Name_en_US\nOR,Ordis\nLY,Lyra\n")
+            .unwrap();
+        // Fragment 500 = pure reminder on Token; fragment 600 = {I} passive support with empty Slot;
+        // fragment 601 = output with [FLEETING].
+        fs::write(
+            csv_root.join("EffectFragments.csv"),
+            "IdGd,Type,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n\
+23,TRIGGER,,,[],[],[],[],[]\n\
+191,CONDITION,,,[],[],[],[],[]\n\
+500,OUTPUT,,,\"(If I leave the Expedition zone, remove me from the game.)\",\"(Si je quitte la zone d'Expédition, retirez-moi de la partie.)\",,,\n\
+600,TRIGGER,,,{I} When you play a Spell —,{I} Lorsque vous jouez un Sort —,,,\n\
+601,OUTPUT,,,I gain [FLEETING].,Je gagne [FLEETING].,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            set_dir.join("NonUniquePrints.csv"),
+            "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n\
+1,ALT_CORE_B_OR_31_C,1,CORE,OR,C,B,0,1,BTG-186-T-EN,0,0,1,1,1,,,0,0,0\n\
+2,ALT_CORE_B_LY_49_C,2,CORE,LY,C,B,0,1,BTG-049-C-EN,2,2,2,2,2,,,0,0,0\n",
+        )
+        .unwrap();
+        fs::write(
+            set_dir.join("PrintEffectFragments.csv"),
+            "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n\
+1,500,1,23,191\n\
+2,601,1,600,191\n",
+        )
+        .unwrap();
+
+        let out_dir = tmp.path().join("out");
+        build_nonunique_index(&root, &["CORE".to_string()], &out_dir).unwrap();
+        let nu_dir = out_dir.join("CORE").join("nonunique");
+
+        let has_no_eff = crate::roar_io::read_roar(&nu_dir.join("has_no_effect.roar")).unwrap();
+        assert!(
+            has_no_eff.contains(0),
+            "vanilla Token with reminder-only text must be in has_no_effect"
+        );
+        assert!(!has_no_eff.contains(1));
+
+        let prints: Vec<NonUniquePrintMeta> =
+            serde_json::from_str(&fs::read_to_string(nu_dir.join("prints.json")).unwrap()).unwrap();
+        assert!(prints[1].main_effect.is_empty());
+        assert_eq!(
+            prints[1].echo_effect.get("fr_FR").map(String::as_str),
+            Some("{I} Lorsque vous jouez un Sort — Je gagne [Fugace].")
+        );
+        assert!(prints[1].keywords.contains(&"ECHO".to_string()));
+        assert!(prints[1].keywords.contains(&"FLEETING".to_string()));
     }
 }

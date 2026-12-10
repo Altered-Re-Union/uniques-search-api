@@ -3,6 +3,9 @@
 ## Example:
 ##   docker build -t uniques-http-api .
 
+# Pinned to Rust 1.86 (workspace MSRV, edition 2024). Keep code compatible with
+# 1.86 (avoid Rust 1.88+ let-chains) unless bumping this image and CI together.
+# Optionally pin `@sha256:...` digests when hardening release builds.
 FROM rust:1.86-bookworm AS builder
 
 WORKDIR /app
@@ -13,7 +16,7 @@ COPY index-core/ ./index-core/
 COPY cli-indexer/ ./cli-indexer/
 COPY uniques-http-api/ ./uniques-http-api/
 
-RUN cargo build --release -p uniques-http-api
+RUN cargo build --release --locked -p uniques-http-api
 
 FROM debian:bookworm-slim AS runtime
 
