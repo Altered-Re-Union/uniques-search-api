@@ -431,7 +431,7 @@ enum EffectFieldSelector {
 }
 
 /// Parses `effect[N][t|c|o|matchCount]` keys into ordered slots (sparse indices allowed),
-/// capping `matchCount` at `UNIQUE_MAX_MAIN_LINES` (`3`) for unique-only `/api/v2/cards`.
+/// capping `matchCount` at `UNIQUE_MAX_MAIN_LINES` (`4`) for unique-only `/api/v2/cards`.
 pub(crate) fn parse_effect_slots(params: &QueryMultiMap) -> ApiResult<Vec<EffectSlotFilter>> {
     parse_effect_slots_with_max(params, UNIQUE_MAX_MAIN_LINES)
 }

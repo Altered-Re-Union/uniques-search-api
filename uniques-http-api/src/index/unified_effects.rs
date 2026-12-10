@@ -325,9 +325,10 @@ impl UnifiedEffectIndex {
         &self.nonunique_effects_etag
     }
 
-    /// Highest 1-based main effect line number supported across unique (`3`) and non-unique prints.
+    /// Highest 1-based main effect line number supported across unique (`M1..M4`) and non-unique prints.
     pub(crate) fn max_main_lines(&self) -> u8 {
-        self.nu_max_main_lines.max(3)
+        self.nu_max_main_lines
+            .max(index_core::compact::MAIN_EFFECT_COUNT as u8)
     }
 
     /// Validate that every `idGd` in `filters` exists in the merged catalog and matches its slot
@@ -558,5 +559,19 @@ fn collect_reachable_on_lines<'a, L: Copy>(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::http::api::cards::test_support::test_state;
+
+    #[test]
+    fn max_main_lines_is_at_least_four_without_nonunique_index() {
+        let state = test_state();
+        assert_eq!(
+            state.snapshot().effects.max_main_lines(),
+            index_core::compact::MAIN_EFFECT_COUNT as u8
+        );
     }
 }

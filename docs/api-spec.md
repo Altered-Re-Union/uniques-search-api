@@ -76,7 +76,7 @@ Filters apply across **both** branches whenever meaningful. Requesting a value t
 | Parameter | Aliases | Type / Encoding | Example | Meaning |
 | --- | --- | --- | --- | --- |
 | `effect[N][t\|c\|o]` | — | int / CSV `u32` (max 32 slots, 256 IDs/bucket) | `effect[0][t]=24&effect[0][o]=42` | Structured main-ability Trigger (`[t]`), Condition (`[c]`), Output (`[o]`) `idGd`s on the **same line**, evaluated across both Uniques (M1..M4) and non-Uniques (`1..=max_main_lines`). |
-| `effect[N][matchCount]` | — | `1..=max_main_lines` (at least `3`; `4` when 4-line non-Uniques are indexed) | `effect[0][matchCount]=2` | Require at least `matchCount` distinct main ability lines matching slot `N` (default `1`). Legacy `/api/v2/cards` remains capped at `1..=3`. |
+| `effect[N][matchCount]` | — | `1..=max_main_lines` (at least `4`; higher if non-Uniques exceed 4 main lines) | `effect[0][matchCount]=2` | Require at least `matchCount` distinct main ability lines matching slot `N` (default `1`). Legacy `/api/v2/cards` is capped at `1..=4`. |
 | `effectMode` | — | `and` \| `or` | `effectMode=or` | Combine multiple `effect[N]` slots with AND (default) or OR. |
 | `support[t\|c\|o]` | — | int / CSV `u32` | `support[o]=90` | Structured echo/support ability `idGd`s on the support line (both branches). |
 | `keywords[]` | `keywords`, `keyword[]`, `keyword` | repeated / CSV | `keywords[]=FLEETING,ECHO` | Canonical keyword tokens (e.g. `FLEETING`, `ANCHORED`, `RESUPPLY`, `BOOSTED`, `ECHO` or alias `SUPPORT`) across both branches. |
