@@ -3,7 +3,9 @@ use std::path::{Component, Path};
 use serde::Deserialize;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
+pub const DECK_FORMATS_CONFIG_FILE: &str = "deck-formats.json";
 pub const FORMATS_CONFIG_FILE: &str = "formats.json";
+pub const SIBLING_FORMAT_FILES: [&str; 2] = [DECK_FORMATS_CONFIG_FILE, FORMATS_CONFIG_FILE];
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct FormatsManifestEntry {
@@ -84,8 +86,9 @@ pub struct FormatDefinition {
     pub exclude_non_deckable_types: Option<bool>,
 }
 
-/// Optional sibling `formats.json` (DeckApi / `CardsData/data/formats/formats.json`) published
-/// alongside `manifest.json` and Frontier season pool files (`frontier.s05.json`).
+/// Optional sibling `deck-formats.json` (`CardApi` / `DeckApi` public bucket) or `formats.json`
+/// (`CardsData/data/formats/formats.json`) published alongside `manifest.json` and Frontier season
+/// pool files (`frontier.s05.json`).
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct DeckFormatsFile {
     #[serde(default)]

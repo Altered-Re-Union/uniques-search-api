@@ -111,6 +111,48 @@ pub struct NonUniqueQueryIndex {
 }
 
 impl NonUniqueQueryIndex {
+    #[cfg(test)]
+    pub fn minimal_for_test(catalog: NonUniqueCatalog) -> Self {
+        Self {
+            catalog,
+            cards: Vec::new(),
+            faction: Default::default(),
+            rarity: Default::default(),
+            product: Default::default(),
+            serialized: None,
+            stats: Default::default(),
+            stat_missing: Default::default(),
+            set: Default::default(),
+            card_type: Default::default(),
+            subtype: Default::default(),
+            keywords: Default::default(),
+            has_no_effect: RoaringBitmap::new(),
+            standard_variation_overrides: RoaringBitmap::new(),
+            cost_relations: Default::default(),
+            family: Default::default(),
+            banned: RoaringBitmap::new(),
+            errated: RoaringBitmap::new(),
+            suspended: RoaringBitmap::new(),
+            prints: Vec::new(),
+            card_types_i18n: Default::default(),
+            ref_lookup: Default::default(),
+            collector_lookup: Default::default(),
+            effect_search_keys: Vec::new(),
+            normalized_names: Vec::new(),
+            name_search_keys: Vec::new(),
+            sort_index: Default::default(),
+            artist_credits: Default::default(),
+            idgd_catalog: Vec::new(),
+            idgd_by_id: Default::default(),
+            id_gd_whole: Default::default(),
+            id_gd_per_line: Default::default(),
+            max_main_lines: 3,
+            built_at_secs: 0,
+            subtypes_i18n: Default::default(),
+            keywords_i18n: Default::default(),
+        }
+    }
+
     pub fn fields_for(&self, print_index: u32) -> Option<CompactNonUniqueFields> {
         CompactNonUniqueView::from_data(&self.cards, print_index).map(|v| v.fields())
     }

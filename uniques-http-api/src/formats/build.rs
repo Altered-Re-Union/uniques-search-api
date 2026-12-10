@@ -40,16 +40,16 @@ pub(crate) fn nonunique_ref_matches_pattern(reference: &str, pattern: &str) -> b
     }
 
     let parts: Vec<&str> = full.split('_').collect();
-    let valid_alt = parts.len() >= 6
-        && parts[0] == "ALT"
+    let valid_prefixed = parts.len() >= 6
+        && matches!(parts[0], "ALT" | "FAN")
         && !parts[4].is_empty()
         && parts[4].bytes().all(|b| b.is_ascii_digit());
 
-    if e.starts_with("ALT_") {
+    if e.starts_with("ALT_") || e.starts_with("FAN_") {
         if e == full {
             return true;
         }
-        if valid_alt {
+        if valid_prefixed {
             let mut booster_parts = parts.clone();
             booster_parts[2] = "B";
             return booster_parts.join("_") == e;
@@ -57,7 +57,7 @@ pub(crate) fn nonunique_ref_matches_pattern(reference: &str, pattern: &str) -> b
         return false;
     }
 
-    if !valid_alt {
+    if !valid_prefixed {
         return false;
     }
     let Ok(ref_num) = parts[4].parse::<u32>() else {
@@ -447,6 +447,14 @@ mod tests {
         assert!(nonunique_ref_matches_pattern("ALT_CORE_B_LY_29_R1", "LY_29"));
         assert!(nonunique_ref_matches_pattern("ALT_TCS3_P_LY_29_R2", "LY_29"));
         assert!(!nonunique_ref_matches_pattern("ALT_CORE_B_LY_28_C", "LY_29"));
+
+        // Fan-content prints (`FAN_<SET>_...`) match family, family+rarity, exact, and booster ref.
+        assert!(nonunique_ref_matches_pattern("FAN_RUA1_A_LY_102_C", "LY_102"));
+        assert!(nonunique_ref_matches_pattern("FAN_RUA1_A_LY_102_C", "LY_102_C"));
+        assert!(nonunique_ref_matches_pattern("FAN_RUA1_A_LY_102_C", "FAN_RUA1_B_LY_102_C"));
+        assert!(nonunique_ref_matches_pattern("FAN_RUA1_A_LY_102_C", "FAN_RUA1_A_LY_102_C"));
+        assert!(!nonunique_ref_matches_pattern("FAN_RUA1_A_LY_102_C", "ALT_RUA1_B_LY_102_C"));
+        assert!(!nonunique_ref_matches_pattern("FAN_RUA1_A_LY_102_C", "LY_102_R1"));
 
         // Full reference matches exact or canonical booster print of an alt-art.
         assert!(nonunique_ref_matches_pattern(
