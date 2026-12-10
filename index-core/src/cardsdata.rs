@@ -371,9 +371,13 @@ impl CardsDataSet {
         if rows.is_empty() {
             return Ok(None);
         }
-        // Mirrors `compact_fields_from_card`: MAIN_EFFECT keeps at most 3 displays (M1/M2/M3);
+        // Mirrors `compact_fields_from_card`: MAIN_EFFECT keeps at most 4 displays (M1/M2/M3/M4);
         // ECHO_EFFECT has no such cap there (first non-zero trigger/condition/output wins).
-        let take = if slot == "MAIN_EFFECT" { 3 } else { rows.len() };
+        let take = if slot == "MAIN_EFFECT" {
+            crate::compact::MAIN_EFFECT_COUNT
+        } else {
+            rows.len()
+        };
         let mut displays = Vec::with_capacity(take.min(rows.len()));
         for row in rows.into_iter().take(take) {
             displays.push(CardEffectDisplay {

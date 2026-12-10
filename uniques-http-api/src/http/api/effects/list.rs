@@ -258,6 +258,7 @@ mod tests {
             m1: None,
             m2: None,
             m3: None,
+            m4: None,
             ec: None,
             is_main,
             is_echo,

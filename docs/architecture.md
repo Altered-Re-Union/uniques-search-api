@@ -64,8 +64,8 @@ Every queryable property is split into **membership** (Roaring bitmaps) and **co
 
 - **Unique branch (`ALL_SETS/`)**:
   - `catalog.json`: family spans (`start_bit`, `max_unique_id`, `card_count`, `name`, `artist`, `card_sub_types`, `set`, `card_family_id`, `collector_family_number`) mapping `card_index <-> ALT_<SET>_B_<faction>_<family>_U_<uid>`.
-  - `cards.bin`: fixed **32-byte** row per `card_index` (`offset = card_index * 32`) holding faction, 5 stats, and 12 `u16` LE `idGd` slots (3 main groups × T/C/O + 1 echo group × T/C/O).
-  - `id_gd/*.roar` & `idgd_catalog.json`: whole-card (`<id>.roar`) and per-line (`_m1`, `_m2`, `_m3`, `_ec`) ability bitmaps and translations.
+  - `cards.bin`: fixed **36-byte** row per `card_index` (`offset = card_index * 36`) holding faction, 5 stats, and 15 `u16` LE `idGd` slots (4 main groups × T/C/O + 1 echo group × T/C/O).
+  - `id_gd/*.roar` & `idgd_catalog.json`: whole-card (`<id>.roar`) and per-line (`_m1`, `_m2`, `_m3`, `_m4`, `_ec`) ability bitmaps and translations.
   - `stats/<field>/<00..15>.roar`, `factions/<FAC>.roar`, `status/{banned,errated,suspended}.roar`, optional `extra/*.roar`.
   - Shared root catalogs (CardsData builds): `families.json` and `artist_credits.json`.
 - **Non-unique branch (`ALL_SETS/nonunique/`)**:

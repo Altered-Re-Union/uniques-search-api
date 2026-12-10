@@ -328,13 +328,17 @@ pub(crate) fn effect_slot_bitmap(
         return None;
     }
 
-    let line_matches = [EffectLine::M1, EffectLine::M2, EffectLine::M3].map(|line| {
-        bitmap_intersect_buckets_on_line(state, line, triggers, conditions, outputs)
-    });
+    let line_matches = [
+        EffectLine::M1,
+        EffectLine::M2,
+        EffectLine::M3,
+        EffectLine::M4,
+    ]
+    .map(|line| bitmap_intersect_buckets_on_line(state, line, triggers, conditions, outputs));
     Some(combine_line_matches(&line_matches, match_count))
 }
 
-fn combine_line_matches(line_matches: &[Option<RoaringBitmap>; 3], match_count: u8) -> RoaringBitmap {
+fn combine_line_matches(line_matches: &[Option<RoaringBitmap>; 4], match_count: u8) -> RoaringBitmap {
     match match_count {
         1 => line_matches
             .iter()
@@ -342,8 +346,8 @@ fn combine_line_matches(line_matches: &[Option<RoaringBitmap>; 3], match_count: 
             .fold(RoaringBitmap::new(), |acc, bmp| acc | bmp),
         2 => {
             let mut out = RoaringBitmap::new();
-            for i in 0..3 {
-                for j in i + 1..3 {
+            for i in 0..4 {
+                for j in i + 1..4 {
                     if let (Some(a), Some(b)) = (&line_matches[i], &line_matches[j]) {
                         out |= &(a & b);
                     }
@@ -351,12 +355,28 @@ fn combine_line_matches(line_matches: &[Option<RoaringBitmap>; 3], match_count: 
             }
             out
         }
-        3 => match (
+        3 => {
+            let mut out = RoaringBitmap::new();
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    for k in j + 1..4 {
+                        if let (Some(a), Some(b), Some(c)) =
+                            (&line_matches[i], &line_matches[j], &line_matches[k])
+                        {
+                            out |= &(a & b & c);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        4 => match (
             &line_matches[0],
             &line_matches[1],
             &line_matches[2],
+            &line_matches[3],
         ) {
-            (Some(a), Some(b), Some(c)) => a & b & c,
+            (Some(a), Some(b), Some(c), Some(d)) => a & b & c & d,
             _ => RoaringBitmap::new(),
         },
         _ => RoaringBitmap::new(),
@@ -1096,7 +1116,7 @@ fn window_indices(
 
 fn build_debug_bga_trigram(view: &index_core::compact::CompactCardView<'_>) -> String {
     let mut triplets: Vec<String> = Vec::new();
-    for g in 0..3 {
+    for g in 0..index_core::compact::MAIN_EFFECT_COUNT {
         if let Some(triplet) = format_tco_triplet(view.main_effect_group(g)) {
             triplets.push(triplet);
         }
@@ -1118,10 +1138,11 @@ fn build_main_effect_localized(
     state: &UniquesIndex,
     view: &index_core::compact::CompactCardView<'_>,
 ) -> BTreeMap<String, String> {
-    let groups: [[u16; 3]; 3] = [
+    let groups: [[u16; 3]; index_core::compact::MAIN_EFFECT_COUNT] = [
         view.main_effect_group(0),
         view.main_effect_group(1),
         view.main_effect_group(2),
+        view.main_effect_group(3),
     ];
 
     let mut locales: BTreeMap<String, ()> = BTreeMap::new();
@@ -1261,7 +1282,7 @@ fn build_abilities(
         })
     };
 
-    let mut out: Vec<CardAbilityV2> = (0..3u8)
+    let mut out: Vec<CardAbilityV2> = (0..index_core::compact::MAIN_EFFECT_COUNT as u8)
         .filter_map(|g| ability(CardAbilityKind::Main, g + 1, view.main_effect_group(g as usize)))
         .collect();
     out.extend(ability(CardAbilityKind::Echo, 1, view.echo_effect()));
@@ -2318,6 +2339,7 @@ mod tests {
             m1: None,
             m2: None,
             m3: None,
+            m4: None,
             ec: None,
             is_main: true,
             is_echo: false,
@@ -2449,6 +2471,7 @@ mod tests {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: true,
                 is_echo: true,
@@ -2465,7 +2488,7 @@ mod tests {
             mountain_power: 1,
             ocean_power: 1,
             forest_power: 1,
-            main_effect: [[0, 0, 95], [0, 0, 0], [0, 0, 0]],
+            main_effect: [[0, 0, 95], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
             echo_effect: [0, 0, 95],
         };
         index.cards = encode_record(&fields).to_vec();

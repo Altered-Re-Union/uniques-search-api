@@ -130,7 +130,7 @@ pub enum CardAbilityKind {
 #[serde(rename_all = "camelCase")]
 pub struct CardAbilityV2 {
     pub kind: CardAbilityKind,
-    /// 1-based line number within `kind` (main: M1..M3 position; echo: always 1).
+    /// 1-based line number within `kind` (main: M1..M4 position; echo: always 1).
     pub line: u8,
     pub trigger: Option<CardAbilityElementV2>,
     pub condition: Option<CardAbilityElementV2>,

@@ -3,17 +3,20 @@ use crate::path::ParsedCardPath;
 use anyhow::{anyhow, Context, Result};
 use std::path::Path;
 
-/// Fixed-size compact representation of a card, matching the 32-byte record layout.
+/// Number of main-effect groups stored per unique card in the compact record (`M1..M4`).
+pub const MAIN_EFFECT_COUNT: usize = 4;
+
+/// Fixed-size compact representation of a card, matching the 36-byte record layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactCardFields {
-    pub faction_code: u8,           // 0..=6
-    pub main_cost: u8,              // 0..=15
-    pub recall_cost: u8,            // 0..=15
-    pub mountain_power: u8,         // 0..=15
-    pub ocean_power: u8,            // 0..=15
-    pub forest_power: u8,           // 0..=15
-    pub main_effect: [[u16; 3]; 3], // [group][T,C,O], 0..=65535 (u16)
-    pub echo_effect: [u16; 3],      // [T,C,O], 0..=65535 (u16)
+    pub faction_code: u8,                          // 0..=6
+    pub main_cost: u8,                             // 0..=15
+    pub recall_cost: u8,                           // 0..=15
+    pub mountain_power: u8,                        // 0..=15
+    pub ocean_power: u8,                           // 0..=15
+    pub forest_power: u8,                          // 0..=15
+    pub main_effect: [[u16; 3]; MAIN_EFFECT_COUNT], // [group][T,C,O], 0..=65535 (u16)
+    pub echo_effect: [u16; 3],                     // [T,C,O], 0..=65535 (u16)
 }
 
 fn id_gd_to_u16(id_gd: u32, slot: &str) -> Result<u16> {
@@ -25,7 +28,7 @@ fn id_gd_to_u16(id_gd: u32, slot: &str) -> Result<u16> {
     })
 }
 
-pub const RECORD_SIZE: usize = 32;
+pub const RECORD_SIZE: usize = 36;
 
 /// Map `mainFaction.reference` to the on-disk faction code (`0` = unknown).
 pub fn faction_code_from_reference(reference: &str) -> u8 {
@@ -72,7 +75,7 @@ pub fn compact_fields_from_card(card: &CardJson) -> Result<CompactCardFields> {
     let mut ocean_power: u8 = 0;
     let mut forest_power: u8 = 0;
 
-    let mut main_effect: [[u16; 3]; 3] = [[0; 3]; 3];
+    let mut main_effect: [[u16; 3]; MAIN_EFFECT_COUNT] = [[0; 3]; MAIN_EFFECT_COUNT];
     let mut echo_effect: [u16; 3] = [0; 3];
 
     for element in &card.card_elements {
@@ -119,7 +122,11 @@ pub fn compact_fields_from_card(card: &CardJson) -> Result<CompactCardFields> {
                 }
             }
             Some("MAIN_EFFECT") => {
-                for (group_idx, display) in element.card_effect_displays.iter().take(3).enumerate()
+                for (group_idx, display) in element
+                    .card_effect_displays
+                    .iter()
+                    .take(MAIN_EFFECT_COUNT)
+                    .enumerate()
                 {
                     if let Some(effect) = &display.card_effect {
                         set_group_from_effect(&mut main_effect[group_idx], effect)?;
@@ -212,8 +219,9 @@ pub fn decode_record(buf: &[u8; RECORD_SIZE]) -> CompactCardFields {
             [read_u16(0), read_u16(1), read_u16(2)],
             [read_u16(3), read_u16(4), read_u16(5)],
             [read_u16(6), read_u16(7), read_u16(8)],
+            [read_u16(9), read_u16(10), read_u16(11)],
         ],
-        echo_effect: [read_u16(9), read_u16(10), read_u16(11)],
+        echo_effect: [read_u16(12), read_u16(13), read_u16(14)],
     }
 }
 
@@ -254,10 +262,11 @@ pub fn encode_record(fields: &CompactCardFields) -> [u8; RECORD_SIZE] {
     buf[4] = fields.ocean_power;
     buf[5] = fields.forest_power;
 
-    let ids: [u16; 12] = [
+    let ids: [u16; 15] = [
         fields.main_effect[0][0], fields.main_effect[0][1], fields.main_effect[0][2],
         fields.main_effect[1][0], fields.main_effect[1][1], fields.main_effect[1][2],
         fields.main_effect[2][0], fields.main_effect[2][1], fields.main_effect[2][2],
+        fields.main_effect[3][0], fields.main_effect[3][1], fields.main_effect[3][2],
         fields.echo_effect[0], fields.echo_effect[1], fields.echo_effect[2],
     ];
 
@@ -345,7 +354,7 @@ impl<'a> CompactCardView<'a> {
     }
 
     pub fn echo_effect(&self) -> [u16; 3] {
-        [self.id_gd(9), self.id_gd(10), self.id_gd(11)]
+        [self.id_gd(12), self.id_gd(13), self.id_gd(14)]
     }
 
     pub fn as_bytes(&self) -> &'a [u8; RECORD_SIZE] {
@@ -412,10 +421,39 @@ mod tests {
             mountain_power: 1,
             ocean_power: 1,
             forest_power: 1,
-            main_effect: [[0, 0, 42], [0; 3], [0; 3]],
+            main_effect: [[0, 0, 42], [0; 3], [0; 3], [0; 3]],
             echo_effect: [0; 3],
         };
         let remap = std::collections::BTreeMap::from([(42u32, 70_000u32)]);
         assert!(remap_id_gd_fields(&mut fields, &remap).is_err());
+    }
+
+    #[test]
+    fn encode_decode_roundtrip_preserves_four_main_effects_and_echo() {
+        let fields = CompactCardFields {
+            faction_code: 5,
+            main_cost: 3,
+            recall_cost: 3,
+            mountain_power: 2,
+            ocean_power: 1,
+            forest_power: 4,
+            main_effect: [
+                [23, 191, 46],
+                [22, 191, 1817],
+                [22, 353, 402],
+                [22, 662, 56],
+            ],
+            echo_effect: [192, 191, 66],
+        };
+        let encoded = encode_record(&fields);
+        assert_eq!(encoded.len(), RECORD_SIZE);
+        assert_eq!(decode_record(&encoded), fields);
+
+        let view = CompactCardView::from_data(&encoded, 0).expect("view");
+        assert_eq!(view.main_effect_group(0), [23, 191, 46]);
+        assert_eq!(view.main_effect_group(1), [22, 191, 1817]);
+        assert_eq!(view.main_effect_group(2), [22, 353, 402]);
+        assert_eq!(view.main_effect_group(3), [22, 662, 56]);
+        assert_eq!(view.echo_effect(), [192, 191, 66]);
     }
 }

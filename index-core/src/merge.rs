@@ -540,7 +540,7 @@ fn merge_id_gd(
 
     // Merge per-effect-line idGd bitmaps (if present in any source).
     for id in sizes.keys().copied().collect::<Vec<_>>() {
-        for line in [EffectLine::M1, EffectLine::M2, EffectLine::M3, EffectLine::Ec] {
+        for line in EffectLine::ALL {
             let file_name = format!("{id}_{}.roar", line.suffix());
             let rel = Path::new("id_gd").join(&file_name);
             let merged = merge_bitmap_files(plan, sources, &rel)?;

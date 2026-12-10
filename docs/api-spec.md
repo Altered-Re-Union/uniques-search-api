@@ -75,7 +75,7 @@ Filters apply across **both** branches whenever meaningful. Requesting a value t
 
 | Parameter | Aliases | Type / Encoding | Example | Meaning |
 | --- | --- | --- | --- | --- |
-| `effect[N][t\|c\|o]` | — | int / CSV `u32` (max 32 slots, 256 IDs/bucket) | `effect[0][t]=24&effect[0][o]=42` | Structured main-ability Trigger (`[t]`), Condition (`[c]`), Output (`[o]`) `idGd`s on the **same line**, evaluated across both Uniques (M1..M3) and non-Uniques (`1..=max_main_lines`). |
+| `effect[N][t\|c\|o]` | — | int / CSV `u32` (max 32 slots, 256 IDs/bucket) | `effect[0][t]=24&effect[0][o]=42` | Structured main-ability Trigger (`[t]`), Condition (`[c]`), Output (`[o]`) `idGd`s on the **same line**, evaluated across both Uniques (M1..M4) and non-Uniques (`1..=max_main_lines`). |
 | `effect[N][matchCount]` | — | `1..=max_main_lines` (at least `3`; `4` when 4-line non-Uniques are indexed) | `effect[0][matchCount]=2` | Require at least `matchCount` distinct main ability lines matching slot `N` (default `1`). Legacy `/api/v2/cards` remains capped at `1..=3`. |
 | `effectMode` | — | `and` \| `or` | `effectMode=or` | Combine multiple `effect[N]` slots with AND (default) or OR. |
 | `support[t\|c\|o]` | — | int / CSV `u32` | `support[o]=90` | Structured echo/support ability `idGd`s on the support line (both branches). |
@@ -252,7 +252,7 @@ Unique-only endpoint (`UniquesIndex`).
 | `mainCost`, `recallCost`, `oceanPower`, `mountainPower`, `forestPower` | `...[]`, `...[gt\|gte\|lt\|lte]` | exact / array / range (`0..=15`) | `mainCost[gte]=3` | Numeric stat filters (do not mix exact, `[]`, and `[gt\|gte\|lt\|lte]` on the same stat). |
 | `costRelation` | — | enum | `costRelation=equal` | `equal` (`eq`), `mainHigher` (`main_higher`, `main_gt`), `recallHigher` (`recall_higher`, `recall_gt`). |
 | `hasZeroPower` | — | boolean | `hasZeroPower=true` | `true`/`1` for cards with at least one power at `0`; `false`/`0`/empty = no filter. |
-| `effect[N][t\|c\|o]`, `effect[N][matchCount]`, `effectMode`, `support[t\|c\|o]`, `hasNoEffect` | — | ability predicates | `effect[0][t]=24` | Same structured `idGd` ability parameters as `/api/v2/search` across M1..M3 and echo. |
+| `effect[N][t\|c\|o]`, `effect[N][matchCount]`, `effectMode`, `support[t\|c\|o]`, `hasNoEffect` | — | ability predicates | `effect[0][t]=24` | Same structured `idGd` ability parameters as `/api/v2/search` across M1..M4 and echo. |
 
 ### Response & pagination options (`GET /api/v2/cards`)
 
@@ -324,7 +324,7 @@ Unique-only endpoint (`UniquesIndex`).
 | Field | Type | Description |
 | --- | --- | --- |
 | `kind` | `"main"` \| `"echo"` | Main effect line or echo (support) line |
-| `line` | integer | 1-based line position within `kind` (main: M1..M3 on Uniques, `1..=N` on non-Uniques; echo: always `1`) |
+| `line` | integer | 1-based line position within `kind` (main: M1..M4 on Uniques, `1..=N` on non-Uniques; echo: always `1`) |
 | `trigger` | `{ idGd, text }` \| `null` | `TRIGGER` element (`null` when absent) |
 | `condition` | `{ idGd, text }` \| `null` | `CONDITION` element (`null` when absent) |
 | `output` | `{ idGd, text }` \| `null` | `OUTPUT` element (`null` when absent) |

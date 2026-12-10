@@ -287,17 +287,17 @@ fn decode_reference(catalog: &Catalog, card_index: u32) -> anyhow::Result<String
 
 ---
 
-## `cards.bin` (Unique 32-byte records)
+## `cards.bin` (Unique 36-byte records)
 
 ### Purpose & file size
 
 `ALL_SETS/cards.bin` is a fixed-width row store keyed by `card_index`, storing playable faction, numeric stats, and compact `idGd` ability slots:
 
 ```text
-len(cards.bin) == catalog.total_bit_span * 32
+len(cards.bin) == catalog.total_bit_span * 36
 ```
 
-### Record layout (32 bytes)
+### Record layout (36 bytes)
 
 All integers are unsigned; `u16` fields are **little-endian**.
 
@@ -313,7 +313,7 @@ offset  size  name            type   notes
 5       1     forest_power    u8     0..=15
 ```
 
-Effect `idGd` slots (24 bytes, 12 × `u16` LE, `0` = empty):
+Effect `idGd` slots (30 bytes, 15 × `u16` LE, `0` = empty):
 
 ```text
 idx  offset  meaning
@@ -326,10 +326,12 @@ idx  offset  meaning
 6    18      MAIN_EFFECT group 2: TRIGGER
 7    20      MAIN_EFFECT group 2: CONDITION
 8    22      MAIN_EFFECT group 2: OUTPUT
-9    24      ECHO_EFFECT: TRIGGER
-10   26      ECHO_EFFECT: CONDITION
-11   28      ECHO_EFFECT: OUTPUT
--    30      reserved (2 bytes, always 0)
+9    24      MAIN_EFFECT group 3: TRIGGER
+10   26      MAIN_EFFECT group 3: CONDITION
+11   28      MAIN_EFFECT group 3: OUTPUT
+12   30      ECHO_EFFECT: TRIGGER
+13   32      ECHO_EFFECT: CONDITION
+14   34      ECHO_EFFECT: OUTPUT
 ```
 
 Rows corresponding to padding slots (missing `UniqueID`s) are **all 0 bytes** (`faction_code == 0`).
@@ -343,7 +345,7 @@ Rows corresponding to padding slots (missing `UniqueID`s) are **all 0 bytes** (`
 | File | Meaning |
 | --- | --- |
 | `{id_gd}.roar` | **Whole-card** bitmap: set bit if the unique card contains `id_gd` on any effect line. |
-| `{id_gd}_m1.roar` .. `{id_gd}_m3.roar` | **Per-line** bitmaps for `MAIN_EFFECT` lines 1..3 (omitted when empty). |
+| `{id_gd}_m1.roar` .. `{id_gd}_m4.roar` | **Per-line** bitmaps for `MAIN_EFFECT` lines 1..4 (omitted when empty). |
 | `{id_gd}_ec.roar` | **Per-line** bitmap for `ECHO_EFFECT` (omitted when empty). |
 
 ### `idgd_catalog.json` schema
@@ -383,8 +385,8 @@ Rows corresponding to padding slots (missing `UniqueID`s) are **all 0 bytes** (`
 - **`bitmap_file`** (`string`): filename relative to `id_gd/` (e.g. `"191.roar"`).
 - **`element_type`** (`string`): `"TRIGGER"`, `"CONDITION"`, or `"OUTPUT"`.
 - **`translations`** (`BTreeMap<String, LocaleText>`): locale key -> `{ "locale": string, "text": string }`.
-- **`m1`**, **`m2`**, **`m3`**, **`ec`** (`BitmapMeta`, optional): `{ card_count, bitmap_bytes, bitmap_file }`, omitted when empty.
-- **`is_main`** (`bool`, defaults to `false`): `true` if this `idGd` appeared on a main effect line (`m1`..`m3`) at least once (OR-merged across collapsed aliases and sets).
+- **`m1`**, **`m2`**, **`m3`**, **`m4`**, **`ec`** (`BitmapMeta`, optional): `{ card_count, bitmap_bytes, bitmap_file }`, omitted when empty.
+- **`is_main`** (`bool`, defaults to `false`): `true` if this `idGd` appeared on a main effect line (`m1`..`m4`) at least once (OR-merged across collapsed aliases and sets).
 - **`is_echo`** (`bool`, defaults to `false`): `true` if this `idGd` appeared on the echo effect line (`ec`) at least once (both `is_main` and `is_echo` may be `true`).
 - **`duplicated_id_gd`** (`u32[]`, optional, omitted when empty): alias `idGd`s collapsed into this canonical `id_gd` (same `element_type` and whitespace-normalized `en_US` text, preferring NBSP-bearing raw text).
 

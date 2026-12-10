@@ -728,8 +728,8 @@ async fn cardsdata_csv_dir_setting_builds_the_mapping_without_the_index_file() {
     assert!(!artists.contains(&serde_json::json!("Edward Chee - Seok Yeong")));
 }
 
-/// Write `[T, C, O]` idGd slots into the single unique's 32-byte `cards.bin` record
-/// (`group` 0..=2 = main M1..M3, 3 = echo). Slot u16 LE at byte `6 + (group * 3 + k) * 2`.
+/// Write `[T, C, O]` idGd slots into the single unique's 36-byte `cards.bin` record
+/// (`group` 0..=3 = main M1..M4, 4 = echo). Slot u16 LE at byte `6 + (group * 3 + k) * 2`.
 fn set_effect_group(idx_dir: &Path, group: usize, tco: [u16; 3]) {
     let path = idx_dir.join("cards.bin");
     let mut bytes = fs::read(&path).unwrap();
@@ -745,7 +745,8 @@ async fn unique_and_nonunique_cards_expose_abilities() {
     // minimal_index idgd catalog: 1 = TRIGGER "{R}", 2 = CONDITION, 3 = OUTPUT "[AFTER_YOU]."
     let (_tmp, state) = build_unified_test_server_patched(|dir| {
         set_effect_group(dir, 0, [1, 2, 3]);
-        set_effect_group(dir, 3, [0, 0, 3]);
+        set_effect_group(dir, 3, [1, 0, 3]);
+        set_effect_group(dir, 4, [0, 0, 3]);
     });
 
     let expected = serde_json::json!([
@@ -754,6 +755,13 @@ async fn unique_and_nonunique_cards_expose_abilities() {
             "line": 1,
             "trigger": { "idGd": 1, "text": { "en_US": "{R}" } },
             "condition": { "idGd": 2, "text": { "en_US": "If you control two or more Plants:" } },
+            "output": { "idGd": 3, "text": { "en_US": "[AFTER_YOU]." } }
+        },
+        {
+            "kind": "main",
+            "line": 4,
+            "trigger": { "idGd": 1, "text": { "en_US": "{R}" } },
+            "condition": null,
             "output": { "idGd": 3, "text": { "en_US": "[AFTER_YOU]." } }
         },
         {
@@ -1144,7 +1152,7 @@ async fn text_search_enforces_same_locale_multi_fragment_phrases_and_cards_q_bou
             mountain_power: 1,
             ocean_power: 1,
             forest_power: 1,
-            main_effect: [[1, 2, 3], [0, 0, 0], [0, 0, 0]],
+            main_effect: [[1, 2, 3], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
             echo_effect: [0, 0, 0],
         });
         let bytes_len = patched.len();
@@ -1680,10 +1688,11 @@ async fn audit_regressions_collector_variations_sorting_frontier_text_and_rules_
         r#"{"version":1,"set":"ALL_SETS","total_cards_indexed":3,"source":"mainFaction.reference","factions":[{"reference":"AX","card_count":2,"bitmap_file":"factions/AX.roar"},{"reference":"YZ","card_count":1,"bitmap_file":"factions/YZ.roar"}],"unknown_count":0,"bitmap_dir":"factions"}"#,
     )
     .unwrap();
-    let mut cards_bin = vec![0u8; 3 * 32];
+    let rec = index_core::compact::RECORD_SIZE;
+    let mut cards_bin = vec![0u8; 3 * rec];
     cards_bin[0] = 1; // AX
-    cards_bin[32] = 1; // AX
-    cards_bin[64] = 6; // YZ (OOF unique in LY family)
+    cards_bin[rec] = 1; // AX
+    cards_bin[2 * rec] = 6; // YZ (OOF unique in LY family)
     fs::write(bundle_dir.join("cards.bin"), cards_bin).unwrap();
 
     let write_roar = |p: PathBuf, bits: &[u32]| {

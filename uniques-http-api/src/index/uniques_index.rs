@@ -279,6 +279,7 @@ impl UniquesIndex {
             view.main_effect_group(0),
             view.main_effect_group(1),
             view.main_effect_group(2),
+            view.main_effect_group(3),
             view.echo_effect(),
         ] {
             for id in group {
@@ -870,6 +871,7 @@ mod tests {
             m1: None,
             m2: None,
             m3: None,
+            m4: None,
             ec: None,
             is_main: true,
             is_echo: false,
@@ -909,7 +911,7 @@ mod tests {
             mountain_power: 0,
             ocean_power: 0,
             forest_power: 0,
-            main_effect: [[1, 2, 3], [0, 0, 0], [0, 0, 0]],
+            main_effect: [[1, 2, 3], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
             echo_effect: [0, 0, 0],
         };
         let f1 = CompactCardFields {
@@ -919,7 +921,7 @@ mod tests {
             mountain_power: 0,
             ocean_power: 0,
             forest_power: 0,
-            main_effect: [[3, 2, 1], [0, 0, 0], [0, 0, 0]],
+            main_effect: [[3, 2, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
             echo_effect: [0, 0, 0],
         };
         idx.cards.extend_from_slice(&encode_record(&f0));

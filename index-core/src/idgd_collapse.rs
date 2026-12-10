@@ -435,6 +435,7 @@ pub fn write_idgd_catalog(
             m1: line_meta(EffectLine::M1)?,
             m2: line_meta(EffectLine::M2)?,
             m3: line_meta(EffectLine::M3)?,
+            m4: line_meta(EffectLine::M4)?,
             ec: line_meta(EffectLine::Ec)?,
             is_main: flags.is_main,
             is_echo: flags.is_echo,
@@ -649,6 +650,7 @@ mod tests {
                 m1: None,
                 m2: None,
                 m3: None,
+                m4: None,
                 ec: None,
                 is_main: true,
                 is_echo: false,
@@ -677,7 +679,7 @@ mod tests {
                 mountain_power: 0,
                 ocean_power: 0,
                 forest_power: 0,
-                main_effect: [[0, 0, 200], [0, 0, 0], [0, 0, 0]],
+                main_effect: [[0, 0, 200], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
                 echo_effect: [0, 0, 200],
             };
             let encoded = crate::compact::encode_record(&fields);

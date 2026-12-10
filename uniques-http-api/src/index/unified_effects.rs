@@ -27,12 +27,17 @@ use crate::http::api::effects::list::{
 use crate::index::loader::NonUniqueEffectLine;
 use crate::index::{NonUniqueQueryIndex, UniquesIndex};
 
-pub(crate) const MAIN_LINES: [EffectLine; 3] = [EffectLine::M1, EffectLine::M2, EffectLine::M3];
+pub(crate) const MAIN_LINES: [EffectLine; 4] = [
+    EffectLine::M1,
+    EffectLine::M2,
+    EffectLine::M3,
+    EffectLine::M4,
+];
 pub(crate) const SUPPORT_LINES: [EffectLine; 1] = [EffectLine::Ec];
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Region {
-    /// A main-effect slot (compacted `effect[N]` index). Searches lines M1/M2/M3.
+    /// A main-effect slot (compacted `effect[N]` index). Searches lines M1/M2/M3/M4.
     Main(u32),
     /// The support/echo slot. Searches line Ec.
     Support,
