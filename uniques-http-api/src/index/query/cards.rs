@@ -868,7 +868,7 @@ pub(crate) fn families_from_bitmap(
         matches.push((group, count, card_index));
     }
 
-    let start = page.unwrap_or(1).saturating_sub(1) as usize * limit;
+    let start = (page.unwrap_or(1).saturating_sub(1) as usize).saturating_mul(limit);
     let mut families = Vec::new();
     let mut example_indices = Vec::new();
     for (group, count, card_index) in matches.into_iter().skip(start).take(limit) {
@@ -917,7 +917,7 @@ pub(crate) fn page_cards_v2_sorted(
 ) -> QueryResult<(Vec<CardV2>, Option<u32>)> {
     if let Some(sort) = sort {
         let offset = page
-            .map(|p| p.saturating_sub(1) as usize * limit)
+            .map(|p| (p.saturating_sub(1) as usize).saturating_mul(limit))
             .unwrap_or_else(|| cursor.unwrap_or(0) as usize);
         let (cards, next_offset_cursor) =
             page_sorted_cards(state, bitmap, offset, limit, sort, debug_bga_trigram)?;

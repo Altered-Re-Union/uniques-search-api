@@ -196,8 +196,7 @@ pub fn remap_cards_bin_file(path: &Path, remap: &BTreeMap<u32, u32>) -> Result<(
     let mut offset: u64 = 0;
 
     while offset < len {
-        let remaining = (len - offset) as usize;
-        let to_read = remaining.min(chunk.len());
+        let to_read = (len - offset).min(chunk.len() as u64) as usize;
         let slice = &mut chunk[..to_read];
 
         file.seek(SeekFrom::Start(offset))?;
@@ -661,5 +660,46 @@ mod tests {
         assert_eq!(map.resolve(200), 100);
         assert_eq!(map.resolve(100), 100);
         assert_eq!(map.resolve_ids(&[200, 300, 100]), vec![100]);
+    }
+
+    #[test]
+    fn remap_cards_bin_file_crosses_one_mib_chunk_boundary() {
+        let dir = std::env::temp_dir().join(format!("remap_chunk_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cards.bin");
+
+        let chunk_records = (1024 * 1024) / RECORD_SIZE;
+        let total_records = chunk_records + 17;
+        let mut buf = vec![0u8; total_records * RECORD_SIZE];
+        for &idx in &[0usize, chunk_records - 1, chunk_records, total_records - 1] {
+            let fields = crate::compact::CompactCardFields {
+                faction_code: 1,
+                main_cost: 0,
+                recall_cost: 0,
+                mountain_power: 0,
+                ocean_power: 0,
+                forest_power: 0,
+                main_effect: [[0, 0, 200], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                echo_effect: [0, 0, 200],
+            };
+            let encoded = crate::compact::encode_record(&fields);
+            buf[idx * RECORD_SIZE..(idx + 1) * RECORD_SIZE].copy_from_slice(&encoded);
+        }
+        fs::write(&path, &buf).unwrap();
+
+        let remap = BTreeMap::from([(200u32, 100u32)]);
+        remap_cards_bin_file(&path, &remap).unwrap();
+
+        let after = fs::read(&path).unwrap();
+        assert_eq!(after.len(), buf.len());
+        for &idx in &[0usize, chunk_records - 1, chunk_records, total_records - 1] {
+            let mut arr = [0u8; RECORD_SIZE];
+            arr.copy_from_slice(&after[idx * RECORD_SIZE..(idx + 1) * RECORD_SIZE]);
+            let decoded = crate::compact::decode_record(&arr);
+            assert_eq!(decoded.main_effect[0][2], 100, "m1_o at record {idx}");
+            assert_eq!(decoded.echo_effect[2], 100, "ec_o at record {idx}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
