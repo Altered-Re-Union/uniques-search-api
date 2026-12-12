@@ -7,17 +7,18 @@ use index_core::bitmap::EffectLine;
 
 use crate::http::api::cards::parse::{parse_query_multimap, parse_request};
 use crate::http::api::error::{bad_request, ApiResult};
-use crate::http::{IndexSnapshot, ServerState};
+use crate::http::ServerState;
 use crate::index::build_bitmap;
 
 use super::filtered::{other_two_buckets, parse_editing, union_on_line, MAIN_LINES, SUPPORT_LINES};
 use super::models::{EffectsFilteredResponse, Region};
 
-pub async fn get_effects_v2(IndexSnapshot(index): IndexSnapshot) -> Response {
+pub async fn get_effects_v2(State(server): State<ServerState>) -> Response {
+    let snapshot = server.app.snapshot();
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
-        index.effects_body().as_ref().clone(),
+        snapshot.index.effects_body().as_ref().clone(),
     )
         .into_response()
 }

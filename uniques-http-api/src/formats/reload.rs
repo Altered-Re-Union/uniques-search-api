@@ -1,10 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::{FormatsSettings, Settings};
-use crate::formats::loader::{load_format_index, read_manifest_versions, FormatIndex};
+use crate::config::Settings;
+use crate::formats::loader::{load_format_index, read_manifest_versions};
 use crate::formats::source::FormatsSource;
-use crate::http::state::{AppState, QuerySnapshot};
+use crate::http::state::AppState;
 use tokio::time::MissedTickBehavior;
 
 pub fn spawn_formats_hot_reload(
@@ -53,24 +53,9 @@ async fn formats_reload_tick(state: &Arc<AppState>, settings: &Settings) -> anyh
     })
     .await?;
 
-    let snapshot = QuerySnapshot {
-        index: Arc::clone(&current.index),
-        nonunique: current.nonunique.clone(),
-        families: current.families.clone(),
-        formats: Arc::new(new_formats),
-        collections: current.collections.clone(),
-    };
+    let mut snapshot = (*current).clone();
+    snapshot.formats = Arc::new(new_formats);
     state.commit(Arc::new(snapshot));
     eprintln!("formats hot-reloaded");
     Ok(())
-}
-
-pub fn rebuild_formats_for_index(
-    index: Arc<crate::index::UniquesIndex>,
-    formats_settings: Option<&FormatsSettings>,
-) -> Arc<FormatIndex> {
-    match formats_settings.filter(|f| f.is_enabled()) {
-        Some(settings) => Arc::new(load_format_index(index.as_ref(), settings)),
-        None => Arc::new(FormatIndex::empty()),
-    }
 }

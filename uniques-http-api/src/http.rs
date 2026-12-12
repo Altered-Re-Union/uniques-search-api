@@ -1,13 +1,11 @@
 pub(crate) mod admin;
 pub mod api;
-pub mod extract;
 pub mod state;
 
 use axum::http::HeaderValue;
 use axum::Router;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-pub use extract::IndexSnapshot;
 pub use state::{AppState, QuerySnapshot, ServerState};
 
 fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
