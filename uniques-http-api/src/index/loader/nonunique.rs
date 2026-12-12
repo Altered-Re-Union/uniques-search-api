@@ -9,12 +9,12 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use index_core::artist_credits::{normalize_wanted_artists, ArtistCredits};
 use index_core::family_catalog::FamilyCatalogEntry;
 use index_core::nonunique::{
     CompactNonUniqueFields, CompactNonUniqueView, NonUniqueCatalog, NonUniqueIdGdCatalog,
-    NonUniqueIdGdEntry, NonUniqueManifest, NonUniquePrintMeta,
+    NonUniqueIdGdEntry, NonUniqueManifest, NonUniquePrintMeta, RECORD_SIZE,
 };
 use roaring::RoaringBitmap;
 
@@ -425,6 +425,14 @@ pub fn load_nonunique_index(storage: &impl IndexStorage) -> Result<Option<NonUni
         0
     };
     let cards = storage.take_bytes("nonunique/cards.bin")?;
+    let expected_cards_len = catalog.total_cards() as u64 * RECORD_SIZE as u64;
+    if cards.len() as u64 != expected_cards_len {
+        bail!(
+            "nonunique/cards.bin size mismatch: expected {expected_cards_len} bytes ({} * {RECORD_SIZE}), got {}",
+            catalog.total_cards(),
+            cards.len()
+        );
+    }
 
     let faction = load_named_bitmap_list(storage, "nonunique/factions", &FACTION_CODES)?;
     let rarity = load_named_bitmap_list(storage, "nonunique/rarity", &["C", "R", "E", "U"])?;
@@ -662,12 +670,13 @@ fn compute_stat_missing(
         let bmp = if prints.len() as u32 == all_prints.len() as u32 && !prints.is_empty() {
             let mut m = RoaringBitmap::new();
             for (idx, meta) in prints.iter().enumerate() {
+                let in_bucket = |v: Option<u8>| v.is_some_and(|x| (x as usize) < VALUE_BUCKETS);
                 let present = match stat {
-                    "main_cost" => meta.main_cost.is_some(),
-                    "recall_cost" => meta.recall_cost.is_some(),
-                    "mountain_power" => meta.mountain_power.is_some(),
-                    "ocean_power" => meta.ocean_power.is_some(),
-                    "forest_power" => meta.forest_power.is_some(),
+                    "main_cost" => in_bucket(meta.main_cost),
+                    "recall_cost" => in_bucket(meta.recall_cost),
+                    "mountain_power" => in_bucket(meta.mountain_power),
+                    "ocean_power" => in_bucket(meta.ocean_power),
+                    "forest_power" => in_bucket(meta.forest_power),
                     _ => false,
                 };
                 if !present {
