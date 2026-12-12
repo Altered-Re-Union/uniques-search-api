@@ -54,6 +54,37 @@ pub struct SetBitmaps {
     pub core_and_coreks: Option<RoaringBitmap>,
 }
 
+impl SetBitmaps {
+    pub fn union_requested(&self, sets: &[String]) -> RoaringBitmap {
+        let has_core = sets.iter().any(|s| s == SET_CORE);
+        let has_coreks = sets.iter().any(|s| s == SET_COREKS);
+        let use_combined = has_core && has_coreks;
+
+        let mut out = RoaringBitmap::new();
+        if use_combined {
+            if let Some(combined) = &self.core_and_coreks {
+                out = combined.clone();
+            } else {
+                if let Some(b) = self.by_set.get(SET_CORE) {
+                    out |= b.clone();
+                }
+                if let Some(b) = self.by_set.get(SET_COREKS) {
+                    out |= b.clone();
+                }
+            }
+        }
+        for code in sets {
+            if use_combined && (code == SET_CORE || code == SET_COREKS) {
+                continue;
+            }
+            if let Some(b) = self.by_set.get(code) {
+                out |= b.clone();
+            }
+        }
+        out
+    }
+}
+
 pub fn build_set_bitmaps(catalog: &Catalog) -> SetBitmaps {
     let mut by_set: BTreeMap<String, RoaringBitmap> = BTreeMap::new();
     for family in &catalog.families {

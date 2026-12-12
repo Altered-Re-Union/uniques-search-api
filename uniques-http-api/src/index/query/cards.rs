@@ -9,8 +9,8 @@ use index_core::family_catalog::FamilyCatalogEntry;
 use index_core::stat_index::StatField;
 
 use crate::collections::CollectionStore;
-use crate::formats::{FormatIndex, FormatLoadStatus};
-use crate::index::loader::{FamilySpanRange, NonUniqueQueryIndex, SetBitmaps, SET_CORE, SET_COREKS};
+use crate::formats::FormatIndex;
+use crate::index::loader::{FamilySpanRange, NonUniqueQueryIndex};
 use crate::index::UniquesIndex;
 
 use super::error::{QueryError, QueryResult};
@@ -19,38 +19,6 @@ use crate::http::api::cards::models::{
     CardsSort, CompareOp, CostPredicate, CostRelation, EffectCombineMode, FamilyMatchV2, SortDir,
     SortField,
 };
-
-fn union_requested_sets(bitmaps: &SetBitmaps, sets: &[String]) -> RoaringBitmap {
-    let has_core = sets.iter().any(|s| s == SET_CORE);
-    let has_coreks = sets.iter().any(|s| s == SET_COREKS);
-    let use_combined = has_core && has_coreks;
-
-    let mut out = RoaringBitmap::new();
-
-    if use_combined {
-        if let Some(combined) = &bitmaps.core_and_coreks {
-            out = combined.clone();
-        } else {
-            if let Some(b) = bitmaps.by_set.get(SET_CORE) {
-                out |= b.clone();
-            }
-            if let Some(b) = bitmaps.by_set.get(SET_COREKS) {
-                out |= b.clone();
-            }
-        }
-    }
-
-    for code in sets {
-        if use_combined && (code == SET_CORE || code == SET_COREKS) {
-            continue;
-        }
-        if let Some(b) = bitmaps.by_set.get(code) {
-            out |= b.clone();
-        }
-    }
-
-    out
-}
 
 pub(crate) fn build_bitmap(
     state: &UniquesIndex,
@@ -103,7 +71,7 @@ pub(crate) fn build_bitmap(
     }
 
     if !req.sets.is_empty() {
-        groups.push(union_requested_sets(state.set_bitmaps(), &req.sets));
+        groups.push(state.set_bitmaps().union_requested(&req.sets));
     }
 
     if !req.refs.is_empty() {
@@ -208,23 +176,6 @@ pub(crate) fn build_bitmap(
         groups.push(unified_search_bitmap(state, q));
     }
 
-    let mut format_exclude: Option<RoaringBitmap> = None;
-    if let Some(id) = &req.format {
-        if let Some(loaded) = format_index.get(id) {
-            match &loaded.status {
-                FormatLoadStatus::Ready {
-                    negated: true,
-                    bitmap,
-                } => format_exclude = Some(bitmap.clone()),
-                FormatLoadStatus::Ready {
-                    negated: false,
-                    bitmap,
-                } => groups.push(bitmap.clone()),
-                FormatLoadStatus::Failed => {}
-            }
-        }
-    }
-
     if let Some(id) = &req.collection {
         if let Some(bitmaps) = collections.get(id) {
             groups.push(bitmaps.unique.clone());
@@ -246,8 +197,8 @@ pub(crate) fn build_bitmap(
     if let Some(exclude) = no_effect_exclude {
         out -= exclude;
     }
-    if let Some(exclude) = format_exclude {
-        out -= exclude;
+    if let Some(id) = &req.format {
+        format_index.apply_to_unique(id, &mut out);
     }
     Ok(out)
 }
@@ -322,6 +273,44 @@ fn all_cards_bitmap(state: &UniquesIndex) -> RoaringBitmap {
     state.present_cards().clone()
 }
 
+/// Evaluate a cost/power predicate against any 0..=15 bucket provider (unique and non-unique).
+pub(crate) fn evaluate_cost_predicate(
+    pred: &CostPredicate,
+    mut get_bucket: impl FnMut(u8) -> Option<RoaringBitmap>,
+) -> RoaringBitmap {
+    let mut out = RoaringBitmap::new();
+    match pred {
+        CostPredicate::Exact(v) => {
+            if let Some(bmp) = get_bucket(*v) {
+                out |= bmp;
+            }
+        }
+        CostPredicate::AnyOf(values) => {
+            for &v in values {
+                if let Some(bmp) = get_bucket(v) {
+                    out |= bmp;
+                }
+            }
+        }
+        CostPredicate::RangeBounds(bounds) => {
+            for candidate in 0u8..=15u8 {
+                let keep = bounds.iter().all(|(op, value)| match op {
+                    CompareOp::Gt => candidate > *value,
+                    CompareOp::Gte => candidate >= *value,
+                    CompareOp::Lt => candidate < *value,
+                    CompareOp::Lte => candidate <= *value,
+                });
+                if keep {
+                    if let Some(bmp) = get_bucket(candidate) {
+                        out |= bmp;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn bitmap_for_cost_predicate(
     state: &UniquesIndex,
     field: StatField,
@@ -331,32 +320,7 @@ fn bitmap_for_cost_predicate(
     let Some(buckets) = state.stats().get(&field) else {
         return Err(QueryError::invalid(format!("missing stats index for {label}")));
     };
-
-    let mut out = RoaringBitmap::new();
-    match pred {
-        CostPredicate::Exact(v) => {
-            out |= buckets[*v as usize].clone();
-        }
-        CostPredicate::AnyOf(values) => {
-            for &v in values {
-                out |= buckets[v as usize].clone();
-            }
-        }
-        CostPredicate::RangeBounds(bounds) => {
-            for v in 0u8..=15u8 {
-                let keep = bounds.iter().all(|(op, value)| match op {
-                    CompareOp::Gt => v > *value,
-                    CompareOp::Gte => v >= *value,
-                    CompareOp::Lt => v < *value,
-                    CompareOp::Lte => v <= *value,
-                });
-                if keep {
-                    out |= buckets[v as usize].clone();
-                }
-            }
-        }
-    }
-    Ok(out)
+    Ok(evaluate_cost_predicate(pred, |v| buckets.get(v as usize).cloned()))
 }
 
 pub(crate) fn combine_effect_bitmaps(
@@ -558,22 +522,6 @@ pub fn rarity_v2_from_code(code: &str) -> CardRarityV2 {
     }
 }
 
-pub fn unique_legal_formats(card_index: u32, formats: &FormatIndex) -> Option<Vec<String>> {
-    if formats.by_id.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for (id, loaded) in &formats.by_id {
-        if let FormatLoadStatus::Ready { negated, bitmap } = &loaded.status {
-            let matches = bitmap.contains(card_index);
-            if (*negated && !matches) || (!*negated && matches) {
-                out.push(id.clone());
-            }
-        }
-    }
-    Some(out)
-}
-
 /// Populate unified-search metadata (`rarity`, `cardType`, `isBanned`, `isErrated`, `isSuspended`,
 /// `legalFormats`) onto a `CardV2` built for a unique card.
 pub fn enrich_unique_card_v2(
@@ -601,7 +549,7 @@ pub fn enrich_unique_card_v2(
     card.is_banned = Some(index.banned().contains(card_index));
     card.is_errated = Some(index.errated().contains(card_index));
     card.is_suspended = Some(index.suspended().contains(card_index));
-    card.legal_formats = unique_legal_formats(card_index, formats);
+    card.legal_formats = formats.unique_legal_formats(card_index);
 }
 
 /// Assemble a full `CardV2` for a non-unique print in `NonUniqueQueryIndex`.
