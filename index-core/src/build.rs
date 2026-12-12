@@ -131,7 +131,7 @@ pub fn build(
 
     match profile.as_mut() {
         Some(p) => {
-            let (_, ns) = BuildProfile::time(|| {
+            let (result, ns) = BuildProfile::time(|| {
                 write_index_outputs(
                     set,
                     dataset_root,
@@ -147,6 +147,7 @@ pub fn build(
                     status,
                 )
             });
+            result?;
             p.write_ns = ns;
             p.cards_indexed = catalog.total_cards_indexed();
         }
@@ -335,7 +336,7 @@ fn index_one_card(
 
     let process_ns = if measure_phases || profile.is_some() {
         let ((), ns) = BuildProfile::time(&mut process);
-        if let Some(p) = profile.as_deref_mut() {
+        if let Some(p) = profile.as_mut() {
             p.process_ns += ns;
         }
         ns

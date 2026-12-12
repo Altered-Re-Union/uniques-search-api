@@ -1,7 +1,9 @@
 use axum::extract::{Path, RawQuery, State};
 use axum::Json;
 
-use crate::http::api::cards::parse::{parse_query_multimap, parse_request, QueryMultiMap};
+use crate::http::api::cards::parse::{
+    parse_debug_bga_trigram, parse_query_multimap, parse_request, QueryMultiMap,
+};
 use crate::http::api::error::{bad_request, map_query_error, not_found, ApiResult};
 use crate::http::ServerState;
 use crate::index::{
@@ -16,7 +18,7 @@ pub async fn get_card_v2(
     RawQuery(query): RawQuery,
 ) -> ApiResult<Json<CardV2>> {
     let params = parse_query_multimap(query.as_deref())?;
-    let debug_bga_trigram = params.contains_key("debug_bga_trigram");
+    let debug_bga_trigram = parse_debug_bga_trigram(&params);
 
     let snapshot = server.app.snapshot();
     let card = snapshot

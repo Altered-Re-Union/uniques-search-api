@@ -1,8 +1,6 @@
 //! Unified unique + non-unique bitmap query evaluation (`search_bitmaps`).
 
-use index_core::bitmap::EffectLine;
 use index_core::faction_index::Faction;
-use index_core::nonunique::canonical_keyword;
 use index_core::set_code::references_for_display_code;
 use roaring::RoaringBitmap;
 
@@ -12,8 +10,10 @@ use crate::http::api::cards::models::{
     EffectSlotFilter,
 };
 use super::error::QueryResult;
+use crate::index::unified_effects::AbilityParts;
 use crate::index::{
-    build_bitmap, evaluate_cost_predicate, NonUniqueQueryIndex, QuerySnapshot, UniquesIndex,
+    build_bitmap, combine_effect_bitmaps, evaluate_cost_predicate, NonUniqueQueryIndex,
+    QuerySnapshot, UnifiedEffectIndex, UniquesIndex,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,19 +84,8 @@ pub(crate) struct SearchRequest {
 }
 
 impl SearchRequest {
-    fn has_unique_only_effects(&self) -> bool {
-        !self.effects.is_empty()
-            || !self.support_t.is_empty()
-            || !self.support_c.is_empty()
-            || !self.support_o.is_empty()
-    }
-
     pub(crate) fn nonunique_branch_excluded(&self) -> bool {
-        if self.kind == KindFilter::UniqueOnly || self.has_unique_only_effects() {
-            return true;
-        }
-        // Formats only index uniques for now (e.g. Frontier include-list of uniques).
-        if self.format.is_some() {
+        if self.kind == KindFilter::UniqueOnly {
             return true;
         }
         if !self.rarities.is_empty()
@@ -130,12 +119,6 @@ impl SearchRequest {
             return true;
         }
         if self.serialized == Some(true) {
-            return true;
-        }
-        if self.effect_text.is_some() {
-            // `effectText` is targeted for non-unique card effect substring search, though we can
-            // fall through if combined; keeping uniques excluded when strictly filtering by effectText
-            // unless empty.
             return true;
         }
         false
@@ -209,7 +192,14 @@ pub(crate) fn search_bitmaps(
         RoaringBitmap::new()
     } else {
         match snapshot.nonunique.as_deref() {
-            Some(nu) => build_nonunique_bitmap(nu, &snapshot.collections, req),
+            Some(nu) => build_nonunique_bitmap(
+                nu,
+                snapshot.index.as_ref(),
+                snapshot.effects.as_ref(),
+                &snapshot.formats,
+                &snapshot.collections,
+                req,
+            ),
             None => RoaringBitmap::new(),
         }
     };
@@ -230,6 +220,9 @@ pub(crate) fn search_bitmaps(
 
 fn build_nonunique_bitmap(
     nu: &NonUniqueQueryIndex,
+    unique: &UniquesIndex,
+    effects: &UnifiedEffectIndex,
+    format_index: &crate::formats::FormatIndex,
     collections: &CollectionStore,
     req: &SearchRequest,
 ) -> RoaringBitmap {
@@ -238,6 +231,39 @@ fn build_nonunique_bitmap(
         return RoaringBitmap::new();
     }
     let mut acc: Option<RoaringBitmap> = None;
+
+    // Structured effect[N][t|c|o] + matchCount + effectMode across main lines (pre-canonicalized).
+    let aliases = unique.id_gd_aliases();
+    let effect_bitmaps: Vec<RoaringBitmap> = req
+        .effects
+        .iter()
+        .filter_map(|slot| {
+            effects.match_nonunique_slot(
+                aliases,
+                AbilityParts {
+                    triggers: &slot.t,
+                    conditions: &slot.c,
+                    outputs: &slot.o,
+                },
+                slot.match_count,
+            )
+        })
+        .collect();
+    if let Some(bmp) = combine_effect_bitmaps(&effect_bitmaps, req.effect_mode) {
+        intersect(&mut acc, bmp);
+    }
+
+    // Structured support[t|c|o] on echo/support line.
+    if let Some(bmp) = effects.match_nonunique_support(
+        aliases,
+        AbilityParts {
+            triggers: &req.support_t,
+            conditions: &req.support_c,
+            outputs: &req.support_o,
+        },
+    ) {
+        intersect(&mut acc, bmp);
+    }
 
     if !req.factions.is_empty() {
         let mut combined = RoaringBitmap::new();
@@ -264,22 +290,7 @@ fn build_nonunique_bitmap(
     if !req.sets.is_empty() {
         let mut combined = RoaringBitmap::new();
         for s in &req.sets {
-            if let Some(bmp) = nu.set.get(s.as_str()) {
-                combined |= bmp;
-            } else {
-                // Also support matching display set code (`BTG` -> `CORE`, etc.).
-                let upper = s.to_ascii_uppercase();
-                for (idx, meta) in nu.prints.iter().enumerate() {
-                    if meta.set.eq_ignore_ascii_case(&upper)
-                        || meta
-                            .set_code
-                            .as_deref()
-                            .is_some_and(|c| c.eq_ignore_ascii_case(&upper))
-                    {
-                        combined.insert(idx as u32);
-                    }
-                }
-            }
+            combined |= nu.set_bitmap_for_code(s);
         }
         intersect(&mut acc, combined);
     }
@@ -319,8 +330,6 @@ fn build_nonunique_bitmap(
     }
 
     if !req.variations.is_empty() {
-        // Variation = product letter (B/A/P), except the prints listed in
-        // `index_core::variation_overrides` (e.g. Kuraokami, Sofia: `P` but base cards).
         let mut combined = RoaringBitmap::new();
         for v in &req.variations {
             match v {
@@ -455,11 +464,11 @@ fn build_nonunique_bitmap(
         }
     }
 
-    acc.unwrap_or_else(|| {
-        let mut all = RoaringBitmap::new();
-        all.insert_range(0..total);
-        all
-    })
+    let mut out = acc.unwrap_or_else(|| nu.all_prints());
+    if let Some(id) = &req.format {
+        format_index.apply_to_nonunique(id, &mut out);
+    }
+    out
 }
 
 fn build_unique_search_bitmap(
@@ -472,6 +481,7 @@ fn build_unique_search_bitmap(
         return Ok(RoaringBitmap::new());
     };
     cards_req.sort = None;
+    cards_req.q = None;
     let mut bitmap = build_bitmap(unique, format_index, collections, &cards_req)?;
     if let Some(banned) = req.banned {
         apply_bool_flag(&mut bitmap, banned, unique.banned());
@@ -493,64 +503,22 @@ fn build_unique_search_bitmap(
         bitmap &= fam_bmp;
     }
     if !req.keywords.is_empty() {
-        bitmap &= unique_keyword_bitmap(unique, &req.keywords, req.keyword_mode);
+        bitmap &= keyword_bitmap(unique.keyword_bitmaps(), &req.keywords, req.keyword_mode);
+    }
+    if let Some(q) = &req.q {
+        if bitmap.is_empty() {
+            return Ok(bitmap);
+        }
+        bitmap = unique.bitmap_for_free_text_in(q, Some(&bitmap));
+    }
+    if let Some(effect_text) = &req.effect_text {
+        if bitmap.is_empty() {
+            return Ok(bitmap);
+        }
+        bitmap = unique.bitmap_for_effect_text_in(effect_text, Some(&bitmap));
     }
     Ok(bitmap)
 }
-
-fn unique_keyword_bitmap(
-    unique: &UniquesIndex,
-    keywords: &[String],
-    mode: KeywordMode,
-) -> RoaringBitmap {
-    let single_kw_bitmap = |canon: &str| -> RoaringBitmap {
-        if canon == "ECHO" {
-            let mut echo = RoaringBitmap::new();
-            for entry in &unique.idgd_catalog().entries {
-                if entry.ec.is_some() {
-                    if let Some(b) = unique.id_gd_per_line().get(&(entry.id_gd, EffectLine::Ec)) {
-                        echo |= b;
-                    }
-                }
-            }
-            return echo;
-        }
-        let mut matching_ids = Vec::new();
-        for entry in &unique.idgd_catalog().entries {
-            let Some(en) = entry.translations.get("en_US").map(|t| t.text.as_str()) else {
-                continue;
-            };
-            if text_has_canonical_keyword(en, canon) {
-                matching_ids.push(entry.id_gd);
-            }
-        }
-        let mut out = RoaringBitmap::new();
-        for id_gd in matching_ids {
-            if let Some(bmp) = unique.id_gd_whole().get(&id_gd) {
-                out |= bmp;
-            }
-        }
-        out
-    };
-
-    match mode {
-        KeywordMode::Or => {
-            let mut u = RoaringBitmap::new();
-            for kw in keywords {
-                u |= single_kw_bitmap(kw);
-            }
-            u
-        }
-        KeywordMode::And => {
-            let mut acc: Option<RoaringBitmap> = None;
-            for kw in keywords {
-                intersect(&mut acc, single_kw_bitmap(kw));
-            }
-            acc.unwrap_or_default()
-        }
-    }
-}
-
 
 fn keyword_bitmap(
     map: &std::collections::BTreeMap<String, RoaringBitmap>,
@@ -585,30 +553,6 @@ fn intersect(acc: &mut Option<RoaringBitmap>, bitmap: RoaringBitmap) {
     });
 }
 
-fn text_has_canonical_keyword(text: &str, expected_canon: &str) -> bool {
-    let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
-            break;
-        };
-        let norm = after[..close].trim().replace(' ', "_");
-        if !norm.is_empty()
-            && norm
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        {
-            if let Some(canon) = canonical_keyword(&norm) {
-                if canon == expected_canon {
-                    return true;
-                }
-            }
-        }
-        rest = &after[close + 1..];
-    }
-    false
-}
-
 fn apply_bool_flag(bitmap: &mut RoaringBitmap, value: bool, flag_bitmap: &RoaringBitmap) {
     if value {
         *bitmap &= flag_bitmap;
@@ -624,32 +568,5 @@ fn bool_bitmap(value: bool, flag_bitmap: &RoaringBitmap, total: u32) -> RoaringB
         let mut all = RoaringBitmap::new();
         all.insert_range(0..total);
         all - flag_bitmap
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn bracket_keyword_matching_avoids_prose_false_positives() {
-        assert!(!super::text_has_canonical_keyword(
-            "{D} Boost target.",
-            "BOOSTED"
-        ));
-        assert!(super::text_has_canonical_keyword(
-            "[BOOSTED].",
-            "BOOSTED"
-        ));
-        assert!(super::text_has_canonical_keyword(
-            "[AFTER_YOU].",
-            "AFTER_YOU"
-        ));
-        assert!(super::text_has_canonical_keyword(
-            "[AFTER YOU].",
-            "AFTER_YOU"
-        ));
-        assert!(super::text_has_canonical_keyword(
-            "[TOUGH 1].",
-            "TOUGH"
-        ));
     }
 }

@@ -244,12 +244,13 @@ impl Catalog {
         Ok(family.start_bit + parsed.unique_id - 1)
     }
 
-    pub fn family_for_bit(&self, bit: u32) -> Result<&FamilyEntry> {
-        let family = self
+    pub fn family_index_for_bit(&self, bit: u32) -> Result<usize> {
+        let idx = self
             .families
             .iter()
-            .rfind(|f| f.start_bit <= bit)
+            .rposition(|f| f.start_bit <= bit)
             .ok_or_else(|| anyhow::anyhow!("bit {bit} is below first family"))?;
+        let family = &self.families[idx];
         let unique_id = bit - family.start_bit + 1;
         if unique_id > family.max_unique_id {
             anyhow::bail!(
@@ -258,7 +259,11 @@ impl Catalog {
                 family.max_unique_id
             );
         }
-        Ok(family)
+        Ok(idx)
+    }
+
+    pub fn family_for_bit(&self, bit: u32) -> Result<&FamilyEntry> {
+        self.family_index_for_bit(bit).map(|idx| &self.families[idx])
     }
 
     pub fn decode_bit(&self, bit: u32) -> Result<DecodedCard> {
@@ -359,7 +364,7 @@ mod tests {
             .join("tests/card-json/ALT_COREKS_B_AX_06_U_5.json");
         let card = crate::card::load_card(&path, None)?;
         let parsed = parse_card_path(
-            &Path::new("json/COREKS/AX/06/ALT_COREKS_B_AX_06_U_5.json"),
+            Path::new("json/COREKS/AX/06/ALT_COREKS_B_AX_06_U_5.json"),
             "COREKS",
         )?;
         let mut b = CatalogBuilder::new("COREKS");

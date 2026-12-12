@@ -2,18 +2,20 @@
 //!
 //! Combines `UniquesIndex` and `NonUniqueQueryIndex` behind one response shape (`cards[]` items
 //! tagged with `"kind": "unique" | "nonunique"` and serialized as rich `CardV2` objects),
-//! supporting full filtering, branch exclusion (e.g. effect/support filters are uniques-only;
-//! non-Character types, `NE` faction, `COMMON`/`RARE`/`EXALTED` rarities, and non-standard
+//! supporting unified effect/support/text/format filtering across both branches, branch-specific
+//! facets (non-Character types, `NE` faction, `COMMON`/`RARE`/`EXALTED` rarities, and non-standard
 //! variations apply to non-uniques), and global sorting across both branches without sorting raw
 //! card vectors per request.
 
+use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 
 use axum::extract::{DefaultBodyLimit, RawQuery, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use index_core::nonunique::{canonical_keyword, NonUniquePrintMeta};
+use index_core::effect_text::canonical_keyword;
+use index_core::nonunique::NonUniquePrintMeta;
 use index_core::stat_index::StatField;
 use roaring::RoaringBitmap;
 use serde::Serialize;
@@ -21,11 +23,12 @@ use serde::Serialize;
 use crate::config::CardsSettings;
 use crate::http::api::cards::models::{AbilityFilters, CardV2, CardsSort, SortDir, SortField};
 use crate::http::api::cards::parse::{
-    get_first, has_any, parse_collection, parse_collector_numbers, parse_cost_predicate,
-    parse_artists, parse_cost_relation, parse_effect_mode, parse_effect_slots, parse_format,
-    parse_has_no_effect, parse_has_zero_power, parse_id_list, parse_name, parse_out_of_faction, parse_q, parse_query_multimap, parse_refs, parse_sets, parse_sort,
+    get_first, parse_artists, parse_collection, parse_collector_numbers, parse_cost_predicate,
+    parse_cost_relation, parse_debug_bga_trigram, parse_effect_mode, parse_effect_slots_with_max,
+    parse_format, parse_has_no_effect, parse_has_zero_power, parse_id_list, parse_name,
+    parse_out_of_faction, parse_q, parse_query_multimap, parse_refs, parse_sets, parse_sort,
     parse_sub_types, parse_u32, parse_usize, resolve_collection_filter, resolve_format_filter,
-    validate_idgd_types, QueryMultiMap,
+    QueryMultiMap,
 };
 use crate::http::api::error::{bad_request, map_query_error, ApiResult};
 use crate::http::ServerState;
@@ -132,7 +135,8 @@ fn respond_search(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
         req.limit,
     );
 
-    let mut cards = Vec::with_capacity(picked.len());
+    let picked_len = picked.len();
+    let mut cards = Vec::with_capacity(picked_len);
     for item in picked {
         match item {
             PickedCard::NonUnique(print_index) => {
@@ -149,14 +153,9 @@ fn respond_search(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
         }
     }
 
-    let next_cursor = if req.page.is_none()
-        && !cards.is_empty()
-        && (offset as u64) + (cards.len() as u64) < total
-    {
-        Some((offset as u64) + (cards.len() as u64))
-    } else {
-        None
-    };
+    // Advance cursor by `picked_len` (not `cards.len()`) so a skipped hydration entry can never
+    // stall cursor pagination on the same offset.
+    let next_cursor = compute_next_cursor(req.page, offset, picked_len, total);
 
     Ok(Json(SearchResponse {
         iter: SearchIter {
@@ -220,8 +219,8 @@ fn respond_facets(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
 
 /// For each value, the number of cards of `matches` that carry it, summed over both branches
 /// (each branch pairs its matching cards with its own per-value bitmaps). Zero counts are omitted.
-fn count_by_value<'a>(
-    branches: [(&RoaringBitmap, Option<&'a BTreeMap<String, RoaringBitmap>>); 2],
+fn count_by_value(
+    branches: [(&RoaringBitmap, Option<&BTreeMap<String, RoaringBitmap>>); 2],
 ) -> BTreeMap<String, u64> {
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     for (matches, by_value) in branches {
@@ -563,8 +562,6 @@ fn page_by_family_sort(
     let mut remaining_skip = offset as u64;
     let mut out = Vec::with_capacity(limit);
 
-    let catalog = unique.catalog();
-
     while out.len() < limit {
         // Advance `current_u` to next non-empty family span if needed.
         if current_u.is_none() {
@@ -631,10 +628,14 @@ fn page_by_family_sort(
             break;
         };
 
-        let ord = match catalog.family_for_bit(u_range.start) {
-            Ok(fam) => compare_nu_vs_family(nu_ref, nu_idx, catalog, fam, &sort.field, sort.dir),
-            Err(_) => Ordering::Less,
-        };
+        let ord = compare_nu_vs_family(
+            nu_ref,
+            nu_idx,
+            unique,
+            u_range.family_index,
+            &sort.field,
+            sort.dir,
+        );
 
         if ord != Ordering::Greater {
             nu_pos += 1;
@@ -683,22 +684,22 @@ fn page_by_family_sort(
 fn compare_nu_vs_family(
     nu: &NonUniqueQueryIndex,
     nu_idx: u32,
-    catalog: &index_core::catalog::Catalog,
-    fam: &index_core::catalog::FamilyEntry,
+    unique: &UniquesIndex,
+    fam_idx: usize,
     field: &SortField,
     dir: SortDir,
 ) -> Ordering {
+    let catalog = unique.catalog();
+    let fam = &catalog.families[fam_idx];
     let nu_ref = nu.catalog.reference_for_index(nu_idx).unwrap_or("");
     let nu_meta: Option<&NonUniquePrintMeta> = nu.print_for(nu_idx);
     let nu_set = nu_meta.map(|m| m.set.as_str()).unwrap_or("");
     let nu_faction = nu_meta.map(|m| m.faction.as_str()).unwrap_or("");
     let u_set = fam.source_set.as_deref().unwrap_or(&catalog.set);
 
-    let nu_num = nu_meta
-        .and_then(|m| m.collector_number.as_deref())
-        .and_then(|s| s.split('-').nth(1))
-        .and_then(|seg| seg.parse::<u32>().ok())
-        .unwrap_or(u32::MAX);
+    let nu_num = crate::index::loader::nonunique::parse_collector_number(
+        nu_meta.and_then(|m| m.collector_number.as_deref()),
+    );
     let u_col_str = fam
         .collector_family_number
         .as_deref()
@@ -740,20 +741,12 @@ fn compare_nu_vs_family(
                 .and_then(|m| m.set_code.as_deref())
                 .unwrap_or(nu_set);
             let u_code = fam.set.code.as_deref().unwrap_or(u_set);
-            let ord = (
-                nu_code,
-                faction_sort_rank(nu_faction),
-                nu_num,
-                set_release_rank(nu_set),
-                nu_ref,
-            )
-                .cmp(&(
-                    u_code,
-                    faction_sort_rank(&fam.faction),
-                    u_num,
-                    set_release_rank(u_set),
-                    fam.first_reference.as_str(),
-                ));
+            let ord = (nu_code, nu_num, set_release_rank(nu_set), nu_ref).cmp(&(
+                u_code,
+                u_num,
+                set_release_rank(u_set),
+                fam.first_reference.as_str(),
+            ));
             if dir == SortDir::Desc {
                 ord.reverse()
             } else {
@@ -779,16 +772,24 @@ fn compare_nu_vs_family(
                 })
                 .map(String::as_str)
                 .unwrap_or(nu_ref);
-            let u_raw = fam
-                .name
-                .get(locale.as_str())
-                .or_else(|| fam.name.get("en_US"))
-                .or_else(|| fam.name.values().next())
-                .map(String::as_str)
-                .unwrap_or("");
-            let u_name = normalize_name_for_search(u_raw);
+            let u_name: Cow<'_, str> = match unique
+                .family_sort_index()
+                .normalized_name(locale.as_str(), fam_idx)
+            {
+                Some(cached) => Cow::Borrowed(cached),
+                None => {
+                    let u_raw = fam
+                        .name
+                        .get(locale.as_str())
+                        .or_else(|| fam.name.get("en_US"))
+                        .or_else(|| fam.name.values().next())
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    Cow::Owned(normalize_name_for_search(u_raw))
+                }
+            };
             let ord = (nu_name, set_release_rank(nu_set), nu_ref).cmp(&(
-                u_name.as_str(),
+                u_name.as_ref(),
                 set_release_rank(u_set),
                 fam.first_reference.as_str(),
             ));
@@ -849,7 +850,7 @@ pub(crate) fn parse_request(
     let q = parse_q(params);
     let name = parse_name(params);
     let effect_text = parse_nonempty_param(params, &["effectText", "effect_text"]);
-    let effects = parse_effect_slots(params)?;
+    let effects = parse_effect_slots_with_max(params, snapshot.effects.max_main_lines())?;
     let effect_mode = parse_effect_mode(params)?;
     let support_t = parse_id_list(params, "support[t]")?;
     let support_c = parse_id_list(params, "support[c]")?;
@@ -863,7 +864,10 @@ pub(crate) fn parse_request(
             support_c: support_c.clone(),
             support_o: support_o.clone(),
         };
-        validate_idgd_types(index, &ability_filters)?;
+        snapshot
+            .effects
+            .validate_filters(index.id_gd_aliases(), &ability_filters)
+            .map_err(|e| bad_request(e.message()))?;
     }
 
     let factions = parse_factions_str(params)?;
@@ -937,7 +941,7 @@ pub(crate) fn parse_request(
         return Err(bad_request("cannot combine 'page' and 'cursor'"));
     }
 
-    let debug_bga_trigram = has_any(params, "debug_bga_trigram");
+    let debug_bga_trigram = parse_debug_bga_trigram(params);
 
     Ok(SearchRequest {
         q,
@@ -1051,7 +1055,7 @@ fn parse_all_sets(params: &QueryMultiMap) -> ApiResult<Vec<String>> {
     let mut out = parse_sets(params)?;
     for s in collect_multi_values(params, &["cardSet[]", "cardSet", "edition[]", "edition"]) {
         let upper = s.trim().to_ascii_uppercase();
-        if !upper.is_empty() && !out.contains(&upper) {
+        if !upper.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(&upper)) {
             out.push(upper);
         }
     }
@@ -1076,11 +1080,36 @@ fn parse_rarities(params: &QueryMultiMap) -> ApiResult<Vec<String>> {
     Ok(out)
 }
 
+fn compute_next_cursor(
+    page: Option<u32>,
+    offset: usize,
+    picked_len: usize,
+    total: u64,
+) -> Option<u64> {
+    if page.is_some() || picked_len == 0 {
+        return None;
+    }
+    let next = (offset as u64).saturating_add(picked_len as u64);
+    (next < total).then_some(next)
+}
+
+/// Parse `cardType[]` / `type[]` values into canonical uppercase type codes.
+///
+/// Legacy `PERMANENT` maps strictly to `LANDMARK_PERMANENT` (matching Altered Set 1 naming and
+/// `alteredcore-website`'s `card-filters.ts` / `altered.json` contract); callers wanting
+/// Expedition Permanents pass `EXPEDITION_PERMANENT` explicitly.
 fn parse_card_types(params: &QueryMultiMap) -> Vec<String> {
     let mut out = Vec::new();
     for v in collect_multi_values(
         params,
-        &["cardType[]", "cardType", "type[]", "type", "cardTypes[]"],
+        &[
+            "cardType[]",
+            "cardType",
+            "type[]",
+            "type",
+            "cardTypes[]",
+            "cardTypes",
+        ],
     ) {
         let upper = match v.to_ascii_uppercase().as_str() {
             "PERMANENT" => "LANDMARK_PERMANENT".to_string(),
@@ -1157,13 +1186,13 @@ fn parse_variations(params: &QueryMultiMap) -> ApiResult<Vec<VariationKind>> {
 pub(crate) fn parse_kind(params: &QueryMultiMap) -> ApiResult<KindFilter> {
     match get_first(params, "kind") {
         Some(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
-            "all" | "both" => Ok(KindFilter::All),
+            "all" | "both" | "unified" => Ok(KindFilter::All),
             "unique" | "uniques" => Ok(KindFilter::UniqueOnly),
             "nonunique" | "non-unique" | "non_unique" | "nonuniques" => {
                 Ok(KindFilter::NonUniqueOnly)
             }
             _ => Err(bad_request(format!(
-                "invalid 'kind': expected all|unique|nonunique, got '{raw}'"
+                "invalid 'kind': expected all|unified|unique|nonunique, got '{raw}'"
             ))),
         },
         _ => Ok(KindFilter::All),
@@ -1172,7 +1201,7 @@ pub(crate) fn parse_kind(params: &QueryMultiMap) -> ApiResult<KindFilter> {
 
 #[cfg(test)]
 mod tests {
-    use super::window_across;
+    use super::{compute_next_cursor, parse_card_types, window_across, QueryMultiMap};
     use roaring::RoaringBitmap;
 
     fn bitmap(values: impl IntoIterator<Item = u32>) -> RoaringBitmap {
@@ -1222,5 +1251,38 @@ mod tests {
         let default = window_across(&first, &second, 0, 10);
         let page_one = window_across(&first, &second, (1u32.saturating_sub(1) as u64) * 10, 10);
         assert_eq!(default, page_one);
+    }
+
+    #[test]
+    fn permanent_alias_maps_only_to_landmark_permanent_and_deduplicates() {
+        let mut params = QueryMultiMap::new();
+        params.insert(
+            "cardType[]".to_string(),
+            vec!["permanent".to_string(), "LANDMARK_PERMANENT".to_string()],
+        );
+        assert_eq!(
+            parse_card_types(&params),
+            vec!["LANDMARK_PERMANENT".to_string()]
+        );
+
+        params.insert(
+            "type[]".to_string(),
+            vec!["EXPEDITION_PERMANENT".to_string()],
+        );
+        let types = parse_card_types(&params);
+        assert!(types.contains(&"LANDMARK_PERMANENT".to_string()));
+        assert!(types.contains(&"EXPEDITION_PERMANENT".to_string()));
+        assert_eq!(types.len(), 2);
+    }
+
+    #[test]
+    fn compute_next_cursor_advances_by_picked_len_and_stops_at_total() {
+        // Even if a picked non-unique failed hydration (cards.len() < picked_len), advancing by
+        // picked_len guarantees pagination progresses past the skipped offset.
+        assert_eq!(compute_next_cursor(None, 0, 10, 25), Some(10));
+        assert_eq!(compute_next_cursor(None, 10, 10, 25), Some(20));
+        assert_eq!(compute_next_cursor(None, 20, 5, 25), None);
+        assert_eq!(compute_next_cursor(None, 0, 0, 25), None);
+        assert_eq!(compute_next_cursor(Some(1), 0, 10, 25), None);
     }
 }
