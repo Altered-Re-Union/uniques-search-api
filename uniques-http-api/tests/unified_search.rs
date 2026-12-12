@@ -1634,6 +1634,11 @@ async fn search_supports_four_line_match_count_subtypes_i18n_debug_flag_and_boun
     assert_eq!(status, 200);
     assert!(body["cards"][0].get("debug_bga_trigram").is_none());
 
+    // SA-018: overly long `q` rejected with 400.
+    let long_q = "x".repeat(600);
+    let (status, _) = get_json(&server, &format!("/api/v2/search?q={long_q}")).await;
+    assert_eq!(status, 400);
+
     // SA-004: effective version incorporates nonunique/manifest.json (> fixture unique 0).
     assert!(server.app.current_built_at_secs() > 0);
 }
