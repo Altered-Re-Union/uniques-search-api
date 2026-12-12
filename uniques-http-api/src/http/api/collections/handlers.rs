@@ -5,7 +5,7 @@ use axum::Json;
 use serde::Serialize;
 
 use crate::collections::{build_collection_bitmaps, parse_refs_body, validate_collection_id};
-use crate::http::api::error::{bad_request, ApiResult};
+use crate::http::api::error::{bad_request, internal_server_error, ApiResult};
 use crate::http::ServerState;
 
 #[derive(Debug, Serialize)]
@@ -21,20 +21,24 @@ pub async fn post_collection(
 ) -> ApiResult<Json<PostCollectionResponse>> {
     validate_collection_id(&collection_id).map_err(bad_request)?;
 
-    let refs = parse_refs_body(&body);
-    if refs.is_empty() {
-        return Err(bad_request("collection must contain at least one reference"));
-    }
-
     let snapshot = server.app.snapshot();
-    let index = snapshot.index.as_ref();
-    let (count, bitmaps) = build_collection_bitmaps(
-        index.catalog(),
-        snapshot.nonunique.as_deref(),
-        &refs,
-        index.manifest().total_bit_span,
-    )
-    .map_err(|e| bad_request(e.to_string()))?;
+    let snap_for_build = Arc::clone(&snapshot);
+    let build_res = tokio::task::spawn_blocking(move || {
+        let refs = parse_refs_body(&body);
+        if refs.is_empty() {
+            return Err("collection must contain at least one reference".to_string());
+        }
+        build_collection_bitmaps(
+            snap_for_build.index.as_ref(),
+            snap_for_build.nonunique.as_deref(),
+            &refs,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| internal_server_error(format!("collection build task failed: {e}")))?;
+
+    let (count, bitmaps) = build_res.map_err(bad_request)?;
 
     snapshot
         .collections
