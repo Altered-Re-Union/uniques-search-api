@@ -51,7 +51,7 @@ pub struct UniquesIndex {
     pub family_lookup_index: FamilyLookupIndex,
     pub family_span_groups: Vec<FamilySpanGroup>,
     pub family_sort_index: FamilySortIndex,
-    /// Uniques only — see `cli-indexer/plans/24-collector-number-ingestion.md`.
+    /// Unique collector-number (`SET-FAMILY` -> spans) lookup index.
     pub collector_number_lookup_index: CollectorNumberLookupIndex,
     /// Card indices that have a populated record in `cards.bin`, excluding unindexed/gap slots
     /// inside family spans.
@@ -213,8 +213,7 @@ impl UniquesIndex {
 
     /// Resolves an exact collector number (`SET-FAMILY-U-UID`, e.g. `BTG-011-U-5`, or the code
     /// as printed on the card, with the faction: `ROC-AX-106-U-5`; case-insensitive) to a
-    /// populated `card_index`. Uniques only — see
-    /// `cli-indexer/plans/24-collector-number-ingestion.md`.
+    /// populated `card_index` in the unique catalog.
     pub fn resolve_card_index_by_collector_number(&self, s: &str) -> Result<u32, CardResolveError> {
         let (norm, faction) = normalize_collector_number(s);
         let parts: Vec<&str> = norm.split('-').collect();

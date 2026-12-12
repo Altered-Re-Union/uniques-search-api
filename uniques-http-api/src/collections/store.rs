@@ -8,8 +8,8 @@ use roaring::RoaringBitmap;
 use crate::config::CollectionsSettings;
 
 /// A named collection resolves to one bitmap per card kind — a collection can mix unique and
-/// non-unique references (see `docs/non-unique-refonte-decisions.md`), and the two live in
-/// separate bit spaces just like the rest of the unique/non-unique split.
+/// non-unique references (see `docs/architecture.md`), and the two live in separate bit spaces
+/// just like the rest of the unique/non-unique split.
 #[derive(Debug, Default, Clone)]
 pub struct CollectionBitmaps {
     pub unique: RoaringBitmap,

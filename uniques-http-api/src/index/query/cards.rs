@@ -819,9 +819,8 @@ fn family_match_from_index(
     })
 }
 
-/// `page` is 1-indexed and always applied (defaulting to page 1) — an unbounded response here is
-/// exactly the "browsing a whole unique category crashes the renderer" problem Lot 3 fixes, so
-/// unlike before this lot, `withFamilies` no longer returns every matching family in one response.
+/// `page` is 1-indexed and always applied (defaulting to page 1) so `withFamilies` slices matching
+/// families by `page` and `limit` rather than returning an unbounded response.
 pub(crate) fn families_from_bitmap(
     state: &UniquesIndex,
     bitmap: &RoaringBitmap,

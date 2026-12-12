@@ -45,8 +45,8 @@ pub struct Cli {
 pub enum BuildSource {
     /// Crawl Equinox raw JSON under `<root>/json/<SET>/...` (default, current pipeline).
     Json,
-    /// Read a CardsData checkout's CSVs under `<root>/data/csv/...` (unique prints only for now;
-    /// see `cli-indexer/plans/15-cardsdata-csv-ingestion.md`).
+    /// Read a CardsData checkout's CSVs under `<root>/data/csv/...` (unique prints; use
+    /// `build-nonunique` for non-unique prints).
     Cardsdata,
 }
 
@@ -78,9 +78,8 @@ pub enum Command {
         #[arg(long, default_value_t = true)]
         merge_duplicated_abilities: bool,
     },
-    /// Build a standalone non-unique index from a CardsData checkout (faction, rarity, product,
-    /// serialization, and the 5 stats shared with uniques — see
-    /// `cli-indexer/plans/16-nonunique-index.md`).
+    /// Build a non-unique index from a CardsData checkout (`nonunique/` directory plus shared
+    /// `families.json` and `artist_credits.json`).
     BuildNonunique {
         /// CardsData checkout root containing `data/csv/NonUnique/<SET>/...`
         #[arg(long)]

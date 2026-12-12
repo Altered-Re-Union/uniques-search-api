@@ -531,8 +531,7 @@ pub fn build_family_lookup_index(catalog: &Catalog) -> FamilyLookupIndex {
 /// Keyed on the collector number's own `SET-FAMILY` segments (e.g. `("BTG", "011")`), which use a
 /// **different** namespace than `FamilyKey`'s `(set reference, faction, family_number)` — the set
 /// segment is the display `code` (`BTG`), not the internal set reference (`COREKS`), and the family
-/// segment is `collector_family_number`, unrelated to `family_number`. See
-/// `cli-indexer/plans/24-collector-number-ingestion.md`.
+/// segment is `collector_family_number`, unrelated to `family_number`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CollectorNumberKey {
     pub set_code: String,

@@ -1,5 +1,5 @@
 //! Shared family catalog: name/type/subtypes, once per `CardFamilyId`, usable by both unique and
-//! non-unique prints of that family. See `cli-indexer/plans/23-family-catalog.md`.
+//! non-unique prints of that family.
 //!
 //! Global (not per-set) data, read straight from CardsData's `CardFamilies.csv` /
 //! `CardFamilySubTypes.csv` — the same join `cardsdata.rs` and `nonunique.rs` each already do once
