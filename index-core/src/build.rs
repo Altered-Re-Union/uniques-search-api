@@ -12,20 +12,16 @@ use crate::progress::{BuildProgress, DiscoveryProgress, WriteProgress};
 use crate::stat_index::{StatIndex, StatIndexBuilder};
 use crate::status_index::StatusFlagsBuilder;
 use anyhow::Result;
+use crate::schema::IndexManifest;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize)]
 pub struct Manifest {
-    pub version: u32,
-    pub set: String,
+    #[serde(flatten)]
+    pub manifest: IndexManifest,
     pub root: String,
-    pub built_at_secs: u64,
-    pub card_count: u32,
-    pub id_gd_count: usize,
-    pub total_bit_span: u32,
-    pub family_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_limit: Option<usize>,
 }
@@ -406,6 +402,7 @@ fn write_index_outputs(
     let id_gd_dir = set_out.join("id_gd");
     fs_create_dir_all(set_out)?;
     catalog.save(&set_out.join("catalog.json"))?;
+    crate::roar_io::remove_roar_files_in_dir(&id_gd_dir)?;
     let bitmap_bytes = bitmaps.write_dir(&id_gd_dir)?;
     let per_line_bitmap_bytes = per_line_bitmaps.write_dir(&id_gd_dir)?;
     let idgd_catalog = idgd_catalog_builder.build(
@@ -437,18 +434,21 @@ fn write_index_outputs(
         .unwrap_or(0);
 
     let manifest = Manifest {
-        version: 1,
-        set: set.to_string(),
+        manifest: IndexManifest {
+            version: 1,
+            set: set.to_string(),
+            kind: None,
+            built_at_secs,
+            card_count: catalog.total_cards_indexed(),
+            id_gd_count: bitmaps.len() as u64,
+            total_bit_span: catalog.total_bit_span,
+            family_count: catalog.families.len() as u64,
+        },
         root: dataset_root
             .canonicalize()
             .unwrap_or_else(|_| dataset_root.to_path_buf())
             .display()
             .to_string(),
-        built_at_secs,
-        card_count: catalog.total_cards_indexed(),
-        id_gd_count: bitmaps.len(),
-        total_bit_span: catalog.total_bit_span,
-        family_count: catalog.families.len(),
         file_limit: limit,
     };
     let manifest_text = serde_json::to_string_pretty(&manifest)?;
