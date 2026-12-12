@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use url::form_urlencoded;
 
 use index_core::faction_index::Faction;
 
-use crate::collections::{validate_collection_id, CollectionStore};
+use crate::collections::{validate_collection_id, CollectionBitmaps, CollectionStore};
 use crate::formats::{FormatIndex, FormatResolveError};
 use crate::http::api::error::{bad_request, collection_not_loaded, internal_server_error, ApiResult};
 use crate::index::text_search::SearchQuery;
@@ -112,18 +113,18 @@ pub(crate) fn parse_collection(params: &QueryMultiMap) -> Option<String> {
 pub(crate) fn resolve_collection_filter(
     collection_id: Option<String>,
     collections: &CollectionStore,
-) -> ApiResult<Option<String>> {
+) -> ApiResult<Option<Arc<CollectionBitmaps>>> {
     let Some(id) = collection_id else {
         return Ok(None);
     };
 
     validate_collection_id(&id).map_err(bad_request)?;
 
-    if collections.get(&id).is_none() {
+    let Some(bitmaps) = collections.get(&id) else {
         return Err(collection_not_loaded(id));
-    }
+    };
 
-    Ok(Some(id))
+    Ok(Some(bitmaps))
 }
 
 pub(crate) fn parse_format(params: &QueryMultiMap) -> Option<String> {

@@ -1,10 +1,12 @@
 //! Unified unique + non-unique bitmap query evaluation (`search_bitmaps`).
 
+use std::sync::Arc;
+
 use index_core::faction_index::Faction;
 use index_core::set_code::references_for_display_code;
 use roaring::RoaringBitmap;
 
-use crate::collections::CollectionStore;
+use crate::collections::{CollectionBitmaps, CollectionStore};
 use crate::http::api::cards::models::{
     AbilityFilters, CardsRequest, CardsSort, CostPredicate, CostRelation, EffectCombineMode,
     EffectSlotFilter,
@@ -74,7 +76,7 @@ pub(crate) struct SearchRequest {
     pub(crate) refs: Vec<String>,
     pub(crate) collector_numbers: Vec<String>,
     pub(crate) format: Option<String>,
-    pub(crate) collection: Option<String>,
+    pub(crate) collection: Option<Arc<CollectionBitmaps>>,
     pub(crate) kind: KindFilter,
     pub(crate) sort: Option<CardsSort>,
     pub(crate) page: Option<u32>,
@@ -197,7 +199,6 @@ pub(crate) fn search_bitmaps(
                 snapshot.index.as_ref(),
                 snapshot.effects.as_ref(),
                 &snapshot.formats,
-                &snapshot.collections,
                 req,
             ),
             None => RoaringBitmap::new(),
@@ -223,7 +224,6 @@ fn build_nonunique_bitmap(
     unique: &UniquesIndex,
     effects: &UnifiedEffectIndex,
     format_index: &crate::formats::FormatIndex,
-    collections: &CollectionStore,
     req: &SearchRequest,
 ) -> RoaringBitmap {
     let total = nu.total();
@@ -400,10 +400,8 @@ fn build_nonunique_bitmap(
         intersect(&mut acc, nu.bitmap_for_artists(&req.artists));
     }
 
-    if let Some(id) = &req.collection {
-        if let Some(bitmaps) = collections.get(id) {
-            intersect(&mut acc, bitmaps.nonunique.clone());
-        }
+    if let Some(bitmaps) = &req.collection {
+        intersect(&mut acc, bitmaps.nonunique.clone());
     }
 
     if !req.refs.is_empty() {
@@ -568,5 +566,68 @@ fn bool_bitmap(value: bool, flag_bitmap: &RoaringBitmap, total: u32) -> RoaringB
         let mut all = RoaringBitmap::new();
         all.insert_range(0..total);
         all - flag_bitmap
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use roaring::RoaringBitmap;
+
+    use crate::collections::CollectionBitmaps;
+    use crate::http::api::cards::parse::{parse_request as parse_cards_request, QueryMultiMap};
+    use crate::http::api::cards::test_support::test_state;
+    use crate::http::api::search::parse_request as parse_search_request;
+    use crate::index::build_bitmap;
+
+    use super::search_bitmaps;
+
+    #[test]
+    fn resolved_collection_snapshot_survives_cache_eviction() {
+        let state = test_state();
+        let snapshot = state.snapshot();
+        snapshot.collections.insert(
+            "deck-evict",
+            Arc::new(CollectionBitmaps {
+                unique: RoaringBitmap::from_iter([2]),
+                nonunique: RoaringBitmap::new(),
+            }),
+        );
+        let mut params: QueryMultiMap = HashMap::new();
+        params.insert("collection".to_string(), vec!["deck-evict".to_string()]);
+
+        let search_req = parse_search_request(&params, &snapshot, false).unwrap();
+        let cards_req = parse_cards_request(
+            snapshot.index.as_ref(),
+            snapshot.formats.as_ref(),
+            false,
+            &snapshot.collections,
+            &params,
+        )
+        .unwrap();
+
+        // Simulate overwriting/clearing the entry after request parsing (TOCTOU race, SA-002).
+        snapshot.collections.insert(
+            "deck-evict",
+            Arc::new(CollectionBitmaps {
+                unique: RoaringBitmap::from_iter([5, 7]),
+                nonunique: RoaringBitmap::new(),
+            }),
+        );
+
+        let (u_bmp, nu_bmp) = search_bitmaps(&snapshot, &search_req).unwrap();
+        assert_eq!(u_bmp, RoaringBitmap::from_iter([2]));
+        assert!(nu_bmp.is_empty());
+
+        let c_bmp = build_bitmap(
+            snapshot.index.as_ref(),
+            snapshot.formats.as_ref(),
+            &snapshot.collections,
+            &cards_req,
+        )
+        .unwrap();
+        assert_eq!(c_bmp, RoaringBitmap::from_iter([2]));
     }
 }
