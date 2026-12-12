@@ -44,6 +44,7 @@ pub use storage::IndexStorage;
 use storage::{read_json, read_roar, read_roar_id_gd};
 
 pub use index_core::schema::{FactionsSummary, IndexManifest, StatsSummary};
+pub(crate) use index_core::set_code::set_release_rank;
 
 pub const SET_CORE: &str = "CORE";
 pub const SET_COREKS: &str = "COREKS";
@@ -228,34 +229,6 @@ pub struct FamilySortIndex {
 
 fn family_set_code<'a>(catalog: &'a Catalog, family: &'a index_core::catalog::FamilyEntry) -> &'a str {
     family.source_set.as_deref().unwrap_or(&catalog.set)
-}
-
-pub(crate) fn set_release_rank(set_ref: &str) -> (usize, &str) {
-    let rank = match set_ref {
-        "CORE" => 0,
-        "COREKS" => 1,
-        "ALIZE" => 2,
-        "BISE" => 3,
-        "JUDGE" => 4,
-        "WCQ25" => 5,
-        "WCF25" => 6,
-        "WCS25" => 7,
-        "CYCLONE" => 8,
-        "DUSTER" => 9,
-        "DUSTERCB" => 10,
-        "DUSTEROP" => 11,
-        "DUSTERTOP" => 12,
-        "TCS3" => 13,
-        "MUSUBI" => 14,
-        "EOLE" => 15,
-        "EOLECB" => 16,
-        "EOLEOP" => 17,
-        "EOLETOP" => 18,
-        "FUGUE" => 19,
-        "WCS26" => 20,
-        _ => usize::MAX,
-    };
-    (rank, set_ref)
 }
 
 pub(crate) fn faction_sort_rank(faction: &str) -> (usize, &str) {
