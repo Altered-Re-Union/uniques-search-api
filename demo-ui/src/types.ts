@@ -2,11 +2,11 @@ export type EffectSlot = {
   t: string;
   c: string;
   o: string;
-  /** How many main-effect lines (M1/M2/M3) must match; sent as `effect[N][matchCount]`. */
+  /** How many main-effect lines (M1/M2/M3/M4) must match; sent as `effect[N][matchCount]`. */
   matchCount: MatchCount;
 };
 
-export type MatchCount = 1 | 2 | 3;
+export type MatchCount = 1 | 2 | 3 | 4;
 
 export const EMPTY_EFFECT_SLOT: EffectSlot = {
   t: '',

@@ -224,7 +224,7 @@ fn translations_from_element(element: &CardEffectElement) -> BTreeMap<String, Lo
     map
 }
 
-/// All `idGd` values on one card, grouped by effect line (`m1`..`m3`, `ec`).
+/// All `idGd` values on one card, grouped by effect line (`m1`..`m4`, `ec`).
 ///
 /// Walks `MAIN_EFFECT` / `ECHO_EFFECT` elements and their `cardEffectDisplays` the same way
 /// effect lines are defined in card JSON (not the compact T/C/O slot projection).
@@ -239,12 +239,17 @@ pub fn id_gds_per_effect_line(card: &CardJson) -> Vec<(EffectLine, u32)> {
 
         match elem_type {
             Some("MAIN_EFFECT") => {
-                for (group_idx, display) in element.card_effect_displays.iter().take(3).enumerate()
+                for (group_idx, display) in element
+                    .card_effect_displays
+                    .iter()
+                    .take(crate::compact::MAIN_EFFECT_COUNT)
+                    .enumerate()
                 {
                     let line = match group_idx {
                         0 => EffectLine::M1,
                         1 => EffectLine::M2,
                         2 => EffectLine::M3,
+                        3 => EffectLine::M4,
                         _ => continue,
                     };
                     if let Some(effect) = &display.card_effect {

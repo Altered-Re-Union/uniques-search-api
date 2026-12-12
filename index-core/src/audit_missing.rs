@@ -156,7 +156,7 @@ mod tests {
             mountain_power: 3,
             ocean_power: 4,
             forest_power: 5,
-            main_effect: [[0; 3]; 3],
+            main_effect: [[0; 3]; 4],
             echo_effect: [0; 3],
         }
     }
