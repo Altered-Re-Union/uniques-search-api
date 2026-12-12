@@ -1,6 +1,11 @@
 [server]
 port = 8080
 
+[http]
+# Allowed CORS origins (e.g. ["https://alteredcore.com"]). Also accepts a comma-separated list via
+# HTTP__CORS_ALLOWED_ORIGINS. Empty (default) allows any origin (Access-Control-Allow-Origin: *).
+cors_allowed_origins = []
+
 [index]
 source = "disk"
 path = "./build/full_index.tar.zst"
