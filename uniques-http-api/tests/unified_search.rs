@@ -497,6 +497,34 @@ async fn kuraokami_promo_print_counts_as_standard_variation() {
 }
 
 #[tokio::test]
+async fn out_of_faction_keeps_or_leaves_out_cards_of_another_faction_than_their_reference() {
+    // Print 10: the rare of the Yzmir family 102 printed in Bravos.
+    let (_tmp, state) = build_unified_test_server_with(
+        "10,ALT_ALIZE_B_YZ_10_R2,102,ALIZE,BR,R,B,0,7,TBF-010-R2,2,3,1,1,1,,,0,0,0\n",
+    );
+    let total = |res: &serde_json::Value| res["iter"]["total"].as_u64().unwrap();
+
+    let (status, only) = get_json(&state, "/api/v2/search?outOfFaction=true").await;
+    assert_eq!(status, 200);
+    assert_eq!(refs_of(&only), ["ALT_ALIZE_B_YZ_10_R2"]);
+    let (_, without) = get_json(&state, "/api/v2/search?outOfFaction=false").await;
+    assert!(!refs_of(&without).contains(&"ALT_ALIZE_B_YZ_10_R2".to_string()));
+    let (_, all) = get_json(&state, "/api/v2/search").await;
+    assert_eq!(total(&only) + total(&without), total(&all));
+
+    // AND with the other filters; the faction is the card's own.
+    let (_, res) = get_json(&state, "/api/v2/search?outOfFaction=true&faction[]=BR").await;
+    assert_eq!(total(&res), 1);
+    let (_, res) = get_json(&state, "/api/v2/search?outOfFaction=true&faction[]=YZ").await;
+    assert_eq!(total(&res), 0);
+    let (_, facets) = get_json(&state, "/api/v2/search/facets?outOfFaction=true").await;
+    assert_eq!(facets["subTypes"], serde_json::json!({ "ROBOT": 1 }));
+
+    let (status, _) = get_json(&state, "/api/v2/search?outOfFaction=maybe").await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
 async fn has_zero_power_keeps_cards_with_a_power_at_zero() {
     let (_tmp, state) = build_unified_test_server_with(EXTRA_ALIZE_PRINTS);
 

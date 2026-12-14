@@ -293,6 +293,9 @@ pub struct CardsRequest {
     /// `hasZeroPower=true`: keep cards with at least one power (forest, mountain, ocean) at 0.
     /// `false` / absent: no filter.
     pub has_zero_power: bool,
+    /// `outOfFaction`: `true` keeps the cards whose faction isn't the one in their reference, `false`
+    /// leaves them out, absent: no filter.
+    pub out_of_faction: Option<bool>,
     /// `artist[]`: artist names, OR'd; a card matches when a name is one of the searchable names
     /// of its credit, or the printed credit itself (case-insensitive, trimmed).
     pub artists: Vec<String>,

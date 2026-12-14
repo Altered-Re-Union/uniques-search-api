@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use roaring::RoaringBitmap;
 
 use index_core::bitmap::EffectLine;
+use index_core::catalog::FamilyEntry;
+use index_core::faction_index::Faction;
 use index_core::family_catalog::FamilyCatalogEntry;
 use index_core::idgd_catalog::IdGdCatalogEntry;
 use index_core::stat_index::StatField;
@@ -184,6 +186,16 @@ pub(crate) fn build_bitmap(
         groups.push(artist_bitmap(state, &req.artists));
     }
 
+    let mut out_of_faction_exclude: Option<RoaringBitmap> = None;
+    if let Some(out_of_faction) = req.out_of_faction {
+        let bmp = out_of_faction_bitmap(&state.catalog().families, state.factions());
+        if out_of_faction {
+            groups.push(bmp);
+        } else {
+            out_of_faction_exclude = Some(bmp);
+        }
+    }
+
     let mut no_effect_exclude: Option<&RoaringBitmap> = None;
     if let Some(has_no_effect) = req.has_no_effect {
         if has_no_effect {
@@ -229,6 +241,9 @@ pub(crate) fn build_bitmap(
         out &= bmp;
     }
     out &= state.present_cards();
+    if let Some(exclude) = out_of_faction_exclude {
+        out -= exclude;
+    }
     if let Some(exclude) = no_effect_exclude {
         out -= exclude;
     }
@@ -236,6 +251,24 @@ pub(crate) fn build_bitmap(
         out -= exclude;
     }
     Ok(out)
+}
+
+/// Uniques whose faction isn't the one in their reference (`ALT_EOLE_B_AX_106_U_1086` is a Lyra
+/// card): of each faction's cards, those outside the families printed with that faction's code.
+fn out_of_faction_bitmap(
+    families: &[FamilyEntry],
+    factions: &BTreeMap<Faction, RoaringBitmap>,
+) -> RoaringBitmap {
+    let mut out = RoaringBitmap::new();
+    for (faction, cards) in factions {
+        let mut strangers = cards.clone();
+        for family in families.iter().filter(|f| f.faction == faction.reference()) {
+            let end = family.start_bit.saturating_add(family.max_unique_id);
+            strangers.remove_range(family.start_bit..end);
+        }
+        out |= strangers;
+    }
+    out
 }
 
 /// Cards with at least one power (forest, mountain, ocean) at 0.
@@ -2157,6 +2190,22 @@ mod tests {
         assert!(bmp_has_fx.contains(5));
         assert!(bmp_has_fx.contains(7));
         assert!(!bmp_has_fx.contains(0));
+    }
+
+    #[test]
+    fn out_of_faction_compares_the_card_faction_with_its_reference() {
+        let state = test_state();
+        let ax = state.index().catalog().families[0].clone();
+        let mut br = ax.clone();
+        br.faction = "BR".to_string();
+        br.start_bit = ax.start_bit + ax.max_unique_id;
+        // AX family: bits 0..10, BR family: 10..20. Card 3 (AX reference) is Bravos, card 12 (BR) is Axiom.
+        let factions = BTreeMap::from([
+            (Faction::Ax, RoaringBitmap::from_iter([0, 1, 12])),
+            (Faction::Br, RoaringBitmap::from_iter([3, 10, 11])),
+        ]);
+        let out = out_of_faction_bitmap(&[ax, br], &factions);
+        assert_eq!(out.iter().collect::<Vec<_>>(), vec![3, 12]);
     }
 
     #[test]
