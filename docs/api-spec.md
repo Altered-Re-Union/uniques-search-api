@@ -125,6 +125,7 @@ to `manifest.json`). `FORMATS_PATH` env overrides `formats.source.path` (disk so
 | Yes       | `mountainPower` / `mountainPower[...]` / `mountainPower[]`          | integer or ranged/array | `mountainPower[gt]=5`           | Mountain power filter.                   |
 | Yes       | `forestPower` / `forestPower[...]` / `forestPower[]`                | integer or ranged/array | `forestPower=2`                 | Forest power filter.                     |
 | Yes       | `hasZeroPower`                                                      | boolean                 | `hasZeroPower=true`             | `true`: only cards with at least one power at 0 (`forestPower == 0` OR `mountainPower == 0` OR `oceanPower == 0`). Cards without powers (Heroes, Spells, …) never match. AND with the other filters, like `hasNoEffect`. `false` or empty: no filter. Any other value: `400`. |
+| Yes       | `outOfFaction`                                                      | boolean                 | `outOfFaction=true`             | `true`: only cards whose faction isn't the one in their reference: the `R2` rares (`ALT_CORE_B_AX_04_R2`) and the uniques of another faction (`ALT_EOLE_B_AX_106_U_1086` is Lyra). `false`: only the others. Empty: no filter. Any other value: `400`. |
 
 
 ### Effect filters

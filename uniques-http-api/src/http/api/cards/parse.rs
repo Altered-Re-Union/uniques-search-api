@@ -178,6 +178,7 @@ pub(crate) fn parse_request(
     let sub_types = parse_sub_types(params);
     let has_no_effect = parse_has_no_effect(params)?;
     let has_zero_power = parse_has_zero_power(params)?;
+    let out_of_faction = parse_out_of_faction(params)?;
     let artists = parse_artists(params);
     let sort = parse_sort(params)?;
     let q = parse_q(params);
@@ -209,6 +210,7 @@ pub(crate) fn parse_request(
         sub_types,
         has_no_effect,
         has_zero_power,
+        out_of_faction,
         artists,
         q,
         debug_bga_trigram,
@@ -731,6 +733,23 @@ pub(crate) fn parse_has_zero_power(params: &QueryMultiMap) -> ApiResult<bool> {
         "true" | "1" => Ok(true),
         _ => Err(bad_request(format!(
             "invalid parameter 'hasZeroPower': expected true or false, got '{trimmed}'"
+        ))),
+    }
+}
+
+/// `outOfFaction=true`: only cards whose faction isn't the one in their reference; `false`: only the
+/// others; absent or empty: no filter.
+pub(crate) fn parse_out_of_faction(params: &QueryMultiMap) -> ApiResult<Option<bool>> {
+    let Some(raw) = get_first(params, "outOfFaction") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "true" | "1" => Ok(Some(true)),
+        "false" | "0" => Ok(Some(false)),
+        _ => Err(bad_request(format!(
+            "invalid parameter 'outOfFaction': expected true or false, got '{trimmed}'"
         ))),
     }
 }
@@ -1370,6 +1389,22 @@ mod tests {
             .0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn parse_out_of_faction_values() {
+        let flag = |value: &str| {
+            let mut p: QueryMultiMap = HashMap::new();
+            p.insert("outOfFaction".to_string(), vec![value.to_string()]);
+            parse_out_of_faction(&p)
+        };
+        assert_eq!(flag("true").unwrap(), Some(true));
+        assert_eq!(flag("1").unwrap(), Some(true));
+        assert_eq!(flag("false").unwrap(), Some(false));
+        assert_eq!(flag("0").unwrap(), Some(false));
+        assert_eq!(flag("").unwrap(), None);
+        assert_eq!(parse_out_of_faction(&HashMap::new()).unwrap(), None);
+        assert_eq!(flag("maybe").unwrap_err().0, StatusCode::BAD_REQUEST);
     }
 
     #[test]

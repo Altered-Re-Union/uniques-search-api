@@ -30,7 +30,7 @@ use crate::http::api::cards::models::{
 use crate::http::api::cards::parse::{
     get_first, has_any, parse_collection, parse_collector_numbers, parse_cost_predicate,
     parse_artists, parse_cost_relation, parse_effect_mode, parse_effect_slots, parse_format,
-    parse_has_no_effect, parse_has_zero_power, parse_id_list, parse_name, parse_q, parse_query_multimap, parse_refs, parse_sets, parse_sort,
+    parse_has_no_effect, parse_has_zero_power, parse_id_list, parse_name, parse_out_of_faction, parse_q, parse_query_multimap, parse_refs, parse_sets, parse_sort,
     parse_sub_types, parse_u32, parse_usize, resolve_collection_filter, resolve_format_filter,
     validate_idgd_types, QueryMultiMap,
 };
@@ -109,6 +109,7 @@ struct SearchRequest {
     cost_relation: Option<CostRelation>,
     has_no_effect: Option<bool>,
     has_zero_power: bool,
+    out_of_faction: Option<bool>,
     artists: Vec<String>,
     refs: Vec<String>,
     collector_numbers: Vec<String>,
@@ -244,6 +245,7 @@ impl SearchRequest {
             sub_types: self.sub_types.clone(),
             has_no_effect: self.has_no_effect,
             has_zero_power: self.has_zero_power,
+            out_of_faction: self.out_of_faction,
             artists: self.artists.clone(),
             q: self.q.clone(),
             format: self.format.clone(),
@@ -1172,6 +1174,7 @@ fn parse_request(
     let cost_relation = parse_cost_relation(params)?;
     let has_no_effect = parse_has_no_effect(params)?;
     let has_zero_power = parse_has_zero_power(params)?;
+    let out_of_faction = parse_out_of_faction(params)?;
     let artists = parse_artists(params);
     let refs = parse_refs(params);
     let collector_numbers = parse_collector_numbers(params);
@@ -1245,6 +1248,7 @@ fn parse_request(
         cost_relation,
         has_no_effect,
         has_zero_power,
+        out_of_faction,
         artists,
         refs,
         collector_numbers,
@@ -1613,6 +1617,13 @@ fn build_nonunique_bitmap(
 
     if req.has_zero_power {
         intersect(&mut acc, nu.bitmap_for_zero_power());
+    }
+
+    if let Some(out_of_faction) = req.out_of_faction {
+        intersect(
+            &mut acc,
+            bool_bitmap(out_of_faction, &nu.bitmap_for_out_of_faction(), total),
+        );
     }
 
     if !req.artists.is_empty() {

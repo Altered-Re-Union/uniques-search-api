@@ -156,6 +156,19 @@ impl NonUniqueQueryIndex {
         out
     }
 
+    /// Prints whose faction isn't the one in their reference: the `R2` rares
+    /// (`ALT_CORE_B_AX_04_R2` is a Bravos card).
+    pub fn bitmap_for_out_of_faction(&self) -> RoaringBitmap {
+        self.bitmap_where(|i| {
+            self.prints.get(i).is_some_and(|p| {
+                p.reference
+                    .split('_')
+                    .nth(3)
+                    .is_some_and(|code| !code.eq_ignore_ascii_case(&p.faction))
+            })
+        })
+    }
+
     pub fn resolve_reference(&self, reference: &str) -> Option<u32> {
         self.ref_lookup
             .get(&reference.trim().to_ascii_uppercase())
