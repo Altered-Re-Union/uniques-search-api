@@ -1344,6 +1344,14 @@ fn load_stats(
             if count == 0 {
                 continue;
             }
+            if (value as usize) >= buckets.len() {
+                bail!(
+                    "stat field {} bucket {} out of range 0..={}",
+                    field_summary.field,
+                    value,
+                    buckets.len() - 1
+                );
+            }
             let relative_path = format!("{}/{value:02}.roar", field_summary.bitmap_dir);
             if !storage.has_file(&relative_path) {
                 eprintln!(
@@ -1526,6 +1534,27 @@ mod tests {
         assert_eq!(sort.set_date_asc[1].start, 0);
         assert_eq!(sort.set_date_desc[0].start, 2);
         assert_eq!(sort.set_date_desc[1].start, 0);
+    }
+
+    #[test]
+    fn load_stats_rejects_out_of_range_bucket_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("load_stats_oob_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = DiskIndexStorage::new(&dir).unwrap();
+        let summary = StatsSummary {
+            version: 1,
+            set: "TEST".to_string(),
+            total_cards_indexed: 1,
+            fields: vec![index_core::schema::StatFieldSummary {
+                field: "main_cost".to_string(),
+                element_reference: "MAIN_COST".to_string(),
+                bitmap_dir: "stats/main_cost".to_string(),
+                counts: BTreeMap::from([(16u8, 1u64)]),
+            }],
+        };
+        let err = load_stats(&storage, &summary).unwrap_err();
+        assert!(err.to_string().contains("out of range"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
