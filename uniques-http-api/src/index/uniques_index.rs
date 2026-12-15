@@ -690,10 +690,8 @@ impl UniquesIndex {
                     if faction.is_some_and(|f| !span.faction.eq_ignore_ascii_case(f)) {
                         continue;
                     }
-                    out.extend(
-                        self.present_cards
-                            .range(span.start_bit..span.start_bit + span.max_unique_id),
-                    );
+                    let end = span.start_bit.saturating_add(span.max_unique_id);
+                    out.extend(self.present_cards.range(span.start_bit..end));
                 }
                 out
             }
