@@ -5,7 +5,7 @@ use url::form_urlencoded;
 use index_core::faction_index::Faction;
 
 use crate::collections::CollectionStore;
-use crate::formats::{FormatIndex, FormatLoadStatus};
+use crate::formats::{FormatIndex, FormatResolveError};
 use crate::http::api::error::{bad_request, collection_not_loaded, internal_server_error, ApiResult};
 use crate::collections::validate_collection_id;
 use crate::index::UniquesIndex;
@@ -96,19 +96,11 @@ pub(crate) fn resolve_format_filter(
     let Some(id) = format_id else {
         return Ok(None);
     };
-
-    if !formats_enabled {
-        return Err(bad_request(format!("unknown format '{id}'")));
-    }
-
-    let Some(loaded) = format_index.get(&id) else {
-        return Err(bad_request(format!("unknown format '{id}'")));
-    };
-
-    match &loaded.status {
-        FormatLoadStatus::Ready { .. } => Ok(Some(id)),
-        FormatLoadStatus::Failed => Err(internal_server_error("format failed to load")),
-    }
+    format_index.validate(&id, formats_enabled).map_err(|e| match e {
+        FormatResolveError::Unknown(u) => bad_request(format!("unknown format '{u}'")),
+        FormatResolveError::Failed => internal_server_error("format failed to load"),
+    })?;
+    Ok(Some(id))
 }
 
 pub(crate) fn parse_request(

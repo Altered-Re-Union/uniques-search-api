@@ -2,42 +2,9 @@ use anyhow::{anyhow, Result};
 use index_core::build_bitmap_from_ref_strs;
 use roaring::RoaringBitmap;
 
-use crate::index::loader::{SetBitmaps, SET_CORE, SET_COREKS};
 use crate::index::UniquesIndex;
 
 use super::schema::{FormatDefinition, FormatMode, FormatsManifestEntry};
-
-pub(crate) fn union_requested_sets(bitmaps: &SetBitmaps, sets: &[String]) -> RoaringBitmap {
-    let has_core = sets.iter().any(|s| s == SET_CORE);
-    let has_coreks = sets.iter().any(|s| s == SET_COREKS);
-    let use_combined = has_core && has_coreks;
-
-    let mut out = RoaringBitmap::new();
-
-    if use_combined {
-        if let Some(combined) = &bitmaps.core_and_coreks {
-            out = combined.clone();
-        } else {
-            if let Some(b) = bitmaps.by_set.get(SET_CORE) {
-                out |= b.clone();
-            }
-            if let Some(b) = bitmaps.by_set.get(SET_COREKS) {
-                out |= b.clone();
-            }
-        }
-    }
-
-    for code in sets {
-        if use_combined && (code == SET_CORE || code == SET_COREKS) {
-            continue;
-        }
-        if let Some(b) = bitmaps.by_set.get(code) {
-            out |= b.clone();
-        }
-    }
-
-    out
-}
 
 /// Build a format bitmap; returns `(negated, bitmap)`.
 pub fn build_format_bitmap(index: &UniquesIndex, def: &FormatDefinition) -> Result<(bool, RoaringBitmap)> {
@@ -55,7 +22,7 @@ pub fn build_format_bitmap(index: &UniquesIndex, def: &FormatDefinition) -> Resu
                         return Err(anyhow!("unknown set code '{code}'"));
                     }
                 }
-                bitmap |= union_requested_sets(index.set_bitmaps(), &def.excluded_sets);
+                bitmap |= index.set_bitmaps().union_requested(&def.excluded_sets);
             }
             if !def.excluded_refs.is_empty() {
                 let refs: Vec<&str> = def.excluded_refs.iter().map(String::as_str).collect();

@@ -31,6 +31,12 @@ pub struct FormatIndex {
     pub manifest_versions: BTreeMap<String, u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatResolveError {
+    Unknown(String),
+    Failed,
+}
+
 impl FormatIndex {
     pub fn empty() -> Self {
         Self::default()
@@ -38,6 +44,60 @@ impl FormatIndex {
 
     pub fn get(&self, id: &str) -> Option<&LoadedFormat> {
         self.by_id.get(id)
+    }
+
+    /// Validate that `id` is a loaded, ready format when formats are enabled.
+    pub fn validate(&self, id: &str, enabled: bool) -> Result<(), FormatResolveError> {
+        if !enabled {
+            return Err(FormatResolveError::Unknown(id.to_string()));
+        }
+        let Some(loaded) = self.by_id.get(id) else {
+            return Err(FormatResolveError::Unknown(id.to_string()));
+        };
+        match &loaded.status {
+            FormatLoadStatus::Ready { .. } => Ok(()),
+            FormatLoadStatus::Failed => Err(FormatResolveError::Failed),
+        }
+    }
+
+    /// Apply format `id` in-place to a unique-branch result bitmap.
+    pub fn apply_to_unique(&self, id: &str, bitmap: &mut RoaringBitmap) {
+        let Some(loaded) = self.by_id.get(id) else {
+            return;
+        };
+        match &loaded.status {
+            FormatLoadStatus::Ready {
+                negated: true,
+                bitmap: excluded,
+                ..
+            } => *bitmap -= excluded,
+            FormatLoadStatus::Ready {
+                negated: false,
+                bitmap: allowed,
+                ..
+            } => *bitmap &= allowed,
+            FormatLoadStatus::Failed => {}
+        }
+    }
+
+    /// Legal format IDs for a unique card index, or `None` when no format is configured.
+    pub fn unique_legal_formats(&self, card_index: u32) -> Option<Vec<String>> {
+        if self.by_id.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (id, loaded) in &self.by_id {
+            if let FormatLoadStatus::Ready {
+                negated, bitmap, ..
+            } = &loaded.status
+            {
+                let matches = bitmap.contains(card_index);
+                if (*negated && !matches) || (!*negated && matches) {
+                    out.push(id.clone());
+                }
+            }
+        }
+        Some(out)
     }
 }
 
