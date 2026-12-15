@@ -205,7 +205,7 @@ export function FilterPanel({
               type="text"
               value={filters.format}
               onChange={(e) => setFilters({ format: e.target.value })}
-              placeholder="sample-50"
+              placeholder="frontier"
               className="mt-1 w-full rounded border border-slate-600 bg-slate-950 px-2 py-1.5 text-sm text-slate-100 placeholder:text-slate-600 focus:border-sky-500 focus:outline-none"
             />
           </label>
