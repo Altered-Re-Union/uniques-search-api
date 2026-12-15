@@ -1,6 +1,7 @@
 pub mod loader;
 mod query;
 mod reload;
+pub mod snapshot;
 pub mod text_search;
 pub mod uniques_index;
 
@@ -11,6 +12,8 @@ pub use loader::{
 };
 pub use reload::{spawn_hot_reload, AnyIndexSource, DiskIndexSource, RemoteIndexSource};
 pub use query::QueryError;
+pub(crate) use snapshot::CardLookupError;
+pub use snapshot::QuerySnapshot;
 pub use uniques_index::{CardResolveError, UniquesIndex};
 pub(crate) use query::{
     build_bitmap, card_v2_from_index, cards_from_indices, enrich_unique_card_v2,

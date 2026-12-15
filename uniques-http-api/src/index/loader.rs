@@ -16,13 +16,11 @@ use index_core::stat_index::StatField;
 use roaring::RoaringBitmap;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::collections::CollectionStore;
 use crate::config::{ArtistsSettings, Settings};
-use crate::formats::{load_format_index, FormatIndex};
 use crate::http::api::effects::{build_effects_list, serialize_effects_list};
-use crate::http::state::{AppState, QuerySnapshot};
+use crate::http::state::AppState;
 use crate::index::text_search::{search_key, SearchQuery};
-use crate::index::UniquesIndex;
+use crate::index::{QuerySnapshot, UniquesIndex};
 
 pub mod archive;
 pub mod disk;
@@ -847,11 +845,19 @@ pub fn load_uniques_index_from(storage: &impl IndexStorage) -> Result<UniquesInd
 
     eprintln!("index load complete");
 
+    let idgd_by_id: HashMap<u32, usize> = idgd_catalog
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.id_gd, idx))
+        .collect();
+
     Ok(UniquesIndex {
         index_dir,
         catalog,
         manifest,
         idgd_catalog,
+        idgd_by_id,
         id_gd_aliases,
         stats_summary,
         factions_summary,
@@ -876,11 +882,6 @@ pub fn load_uniques_index_from(storage: &impl IndexStorage) -> Result<UniquesInd
         effects_body,
         artist_credits: Default::default(),
     })
-}
-
-/// Eagerly load the full merged index directory into memory.
-pub fn load_uniques_index(index_dir: &Path) -> Result<UniquesIndex> {
-    load_uniques_index_from(&DiskIndexStorage::new(index_dir)?)
 }
 
 /// `Ok(empty)` when this storage root has no `families.json` — older build, or nothing built via
@@ -1022,28 +1023,14 @@ pub fn load_app_state(settings: &Settings) -> Result<AppState> {
     build_app_state(bundle, settings)
 }
 
-pub fn build_app_state(mut bundle: LoadedIndexBundle, settings: &Settings) -> Result<AppState> {
-    bundle.bind_artist_credits(&settings.artists)?;
-    let LoadedIndexBundle {
-        index,
-        mut nonunique,
-        families,
-        ..
-    } = bundle;
-    if let Some(ref mut nu) = nonunique {
-        nu.bind_families(&families);
-    }
-    let formats = match settings.formats.as_ref().filter(|f| f.is_enabled()) {
-        Some(formats_settings) => Arc::new(load_format_index(&index, formats_settings)),
-        None => Arc::new(FormatIndex::empty()),
-    };
-    Ok(AppState::new(QuerySnapshot {
-        index: Arc::new(index),
-        families: Arc::new(families),
-        nonunique: nonunique.map(Arc::new),
-        formats,
-        collections: CollectionStore::new(&settings.collections),
-    }))
+pub fn build_app_state(bundle: LoadedIndexBundle, settings: &Settings) -> Result<AppState> {
+    let snapshot = QuerySnapshot::assemble(
+        bundle,
+        &settings.artists,
+        settings.formats.as_ref(),
+        &settings.collections,
+    )?;
+    Ok(AppState::new(snapshot))
 }
 
 /// Load index only (empty format catalog) for tests.

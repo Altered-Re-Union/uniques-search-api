@@ -15,7 +15,6 @@ use axum::routing::get;
 use axum::{Json, Router};
 use index_core::bitmap::EffectLine;
 use index_core::faction_index::Faction;
-use index_core::idgd_catalog::IdGdCatalogEntry;
 use index_core::nonunique::{canonical_keyword, NonUniquePrintMeta};
 use index_core::set_code::references_for_display_code;
 use index_core::stat_index::StatField;
@@ -41,8 +40,7 @@ use crate::http::state::QuerySnapshot;
 use crate::http::ServerState;
 use crate::index::loader::{faction_sort_rank, normalize_name_for_search, set_release_rank};
 use crate::index::{
-    build_bitmap, card_v2_from_index, enrich_unique_card_v2, nonunique_card_v2,
-    subtype_names_from_index, NonUniqueQueryIndex, UniquesIndex,
+    build_bitmap, NonUniqueQueryIndex, UniquesIndex,
 };
 
 pub fn router(cards: &CardsSettings) -> Router<ServerState> {
@@ -336,45 +334,18 @@ fn respond_search(server: &ServerState, params: &QueryMultiMap) -> ApiResult<Jso
         req.limit,
     );
 
-    let subtype_names = subtype_names_from_index(unique);
-    let need_unique_idgd = picked.iter().any(|item| matches!(item, PickedCard::Unique(_)));
-    let idgd_by_id: BTreeMap<u32, &IdGdCatalogEntry> = if need_unique_idgd {
-        unique
-            .idgd_catalog()
-            .entries
-            .iter()
-            .map(|e| (e.id_gd, e))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
-
     let mut cards = Vec::with_capacity(picked.len());
     for item in picked {
         match item {
             PickedCard::NonUnique(print_index) => {
-                if let Some(nu) = nonunique {
-                    if let Some(card) = nonunique_card_v2(
-                        nu,
-                        print_index,
-                        &snapshot.families,
-                        &subtype_names,
-                    ) {
-                        cards.push(SearchCard::NonUnique { card });
-                    }
+                if let Some(card) = snapshot.hydrate_nonunique(print_index) {
+                    cards.push(SearchCard::NonUnique { card });
                 }
             }
             PickedCard::Unique(card_index) => {
-                let mut card =
-                    card_v2_from_index(unique, card_index, &idgd_by_id, req.debug_bga_trigram)
-                        .map_err(map_query_error)?;
-                enrich_unique_card_v2(
-                    &mut card,
-                    card_index,
-                    unique,
-                    nonunique,
-                    &snapshot.formats,
-                );
+                let card = snapshot
+                    .hydrate_unique(card_index, req.debug_bga_trigram)
+                    .map_err(map_query_error)?;
                 cards.push(SearchCard::Unique { card });
             }
         }

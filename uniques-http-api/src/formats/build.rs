@@ -93,20 +93,9 @@ pub fn load_single_format_from_text(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    use axum::body::Bytes;
     use index_core::catalog::{Catalog, FamilyEntry, FamilySet};
-    use index_core::idgd_catalog::IdGdCatalog;
-    use index_core::idgd_collapse::IdGdAliasMap;
 
-    use crate::index::loader::{
-        build_collector_number_lookup_index, build_family_lookup_index, build_family_span_groups,
-        build_name_search_index, build_set_bitmaps, FactionsSummary, IndexManifest, StatsSummary,
-        SET_CORE, SET_COREKS,
-    };
+    use crate::index::loader::{SET_CORE, SET_COREKS};
     use crate::index::UniquesIndex;
 
     use super::*;
@@ -159,61 +148,9 @@ mod tests {
             ],
             total_bit_span: 8,
         };
-        let set_bitmaps = build_set_bitmaps(&catalog);
-        UniquesIndex {
-            index_dir: PathBuf::from("/test"),
-            catalog: catalog.clone(),
-            manifest: IndexManifest {
-                version: 1,
-                set: "TEST".to_string(),
-                kind: None,
-                built_at_secs: 0,
-                card_count: 8,
-                id_gd_count: 0,
-                total_bit_span: 8,
-                family_count: 2,
-            },
-            idgd_catalog: IdGdCatalog {
-                set: "TEST".to_string(),
-                entries: vec![],
-            },
-            id_gd_aliases: IdGdAliasMap::default(),
-            stats_summary: StatsSummary {
-                version: 1,
-                set: "TEST".to_string(),
-                total_cards_indexed: 8,
-                fields: vec![],
-            },
-            factions_summary: FactionsSummary {
-                version: 1,
-                set: "TEST".to_string(),
-                total_cards_indexed: 8,
-                source: String::new(),
-                factions: vec![],
-                unknown_count: 0,
-                bitmap_dir: String::new(),
-            },
-            cards: vec![],
-            id_gd_whole: BTreeMap::new(),
-            id_gd_per_line: BTreeMap::new(),
-            stats: BTreeMap::new(),
-            factions: BTreeMap::new(),
-            set_bitmaps,
-            cost_relations: Default::default(),
-            subtype_bitmaps: BTreeMap::new(),
-            no_effect_bitmap: Default::default(),
-            banned: RoaringBitmap::new(),
-            errated: RoaringBitmap::new(),
-            suspended: RoaringBitmap::new(),
-            name_search_index: build_name_search_index(&catalog),
-            family_lookup_index: build_family_lookup_index(&catalog),
-            family_span_groups: build_family_span_groups(&catalog),
-            family_sort_index: Default::default(),
-            collector_number_lookup_index: build_collector_number_lookup_index(&catalog),
-            present_cards: RoaringBitmap::from_iter(0..catalog.total_bit_span),
-            effects_body: Arc::new(Bytes::from_static(b"[]")),
-            artist_credits: Default::default(),
-        }
+        let mut idx = UniquesIndex::minimal_for_test(catalog, 0);
+        idx.present_cards = RoaringBitmap::from_iter(0..idx.catalog.total_bit_span);
+        idx
     }
 
     #[test]

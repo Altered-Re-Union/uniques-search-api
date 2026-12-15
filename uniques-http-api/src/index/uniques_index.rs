@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use index_core::bitmap::EffectLine;
 use index_core::catalog::Catalog;
 use index_core::compact::{CompactCardView, RECORD_SIZE};
 use index_core::faction_index::Faction;
-use index_core::idgd_catalog::IdGdCatalog;
+use index_core::idgd_catalog::{IdGdCatalog, IdGdCatalogEntry};
 use index_core::idgd_collapse::IdGdAliasMap;
 use index_core::path::{parse_card_reference, split_collector_faction};
 use index_core::stat_index::StatField;
@@ -25,6 +25,8 @@ pub struct UniquesIndex {
     pub catalog: Catalog,
     pub manifest: IndexManifest,
     pub idgd_catalog: IdGdCatalog,
+    /// O(1) lookup from `id_gd` to entry index in `idgd_catalog.entries` (built once at load).
+    pub idgd_by_id: HashMap<u32, usize>,
     pub id_gd_aliases: IdGdAliasMap,
     pub stats_summary: StatsSummary,
     pub factions_summary: FactionsSummary,
@@ -87,6 +89,12 @@ impl UniquesIndex {
 
     pub fn idgd_catalog(&self) -> &IdGdCatalog {
         &self.idgd_catalog
+    }
+
+    pub fn idgd_entry(&self, id_gd: u32) -> Option<&IdGdCatalogEntry> {
+        self.idgd_by_id
+            .get(&id_gd)
+            .and_then(|&idx| self.idgd_catalog.entries.get(idx))
     }
 
     pub fn id_gd_aliases(&self) -> &IdGdAliasMap {
@@ -179,6 +187,78 @@ impl UniquesIndex {
 
     pub fn effects_body(&self) -> &Arc<Bytes> {
         &self.effects_body
+    }
+
+    #[cfg(test)]
+    pub(crate) fn minimal_for_test(catalog: Catalog, built_at_secs: u64) -> Self {
+        use crate::index::loader::{
+            build_collector_number_lookup_index, build_family_lookup_index, build_family_sort_index,
+            build_family_span_groups, build_name_search_index, build_set_bitmaps,
+            CostRelationBitmaps, FactionsSummary, IndexManifest, StatsSummary,
+        };
+        let set_bitmaps = build_set_bitmaps(&catalog);
+        let family_lookup_index = build_family_lookup_index(&catalog);
+        let name_search_index = build_name_search_index(&catalog);
+        let family_span_groups = build_family_span_groups(&catalog);
+        let family_sort_index = build_family_sort_index(&catalog);
+        let collector_number_lookup_index = build_collector_number_lookup_index(&catalog);
+        let total_bit_span = catalog.total_bit_span;
+        let family_count = catalog.families.len() as u64;
+        Self {
+            index_dir: PathBuf::from("/test"),
+            manifest: IndexManifest {
+                version: 1,
+                set: catalog.set.clone(),
+                kind: None,
+                built_at_secs,
+                card_count: total_bit_span,
+                id_gd_count: 0,
+                total_bit_span,
+                family_count,
+            },
+            stats_summary: StatsSummary {
+                version: 1,
+                set: catalog.set.clone(),
+                total_cards_indexed: total_bit_span,
+                fields: vec![],
+            },
+            factions_summary: FactionsSummary {
+                version: 1,
+                set: catalog.set.clone(),
+                total_cards_indexed: total_bit_span,
+                source: String::new(),
+                factions: vec![],
+                unknown_count: 0,
+                bitmap_dir: String::new(),
+            },
+            idgd_catalog: IdGdCatalog {
+                set: catalog.set.clone(),
+                entries: vec![],
+            },
+            idgd_by_id: HashMap::new(),
+            id_gd_aliases: IdGdAliasMap::default(),
+            catalog,
+            cards: vec![],
+            id_gd_whole: BTreeMap::new(),
+            id_gd_per_line: BTreeMap::new(),
+            stats: BTreeMap::new(),
+            factions: BTreeMap::new(),
+            set_bitmaps,
+            cost_relations: CostRelationBitmaps::default(),
+            subtype_bitmaps: BTreeMap::new(),
+            no_effect_bitmap: RoaringBitmap::new(),
+            banned: RoaringBitmap::new(),
+            errated: RoaringBitmap::new(),
+            suspended: RoaringBitmap::new(),
+            name_search_index,
+            family_lookup_index,
+            family_span_groups,
+            family_sort_index,
+            collector_number_lookup_index,
+            present_cards: RoaringBitmap::new(),
+            effects_body: Arc::new(Bytes::from_static(b"[]")),
+            artist_credits: Default::default(),
+        }
     }
 
     pub fn card_view(&self, card_index: u32) -> Option<CompactCardView<'_>> {
