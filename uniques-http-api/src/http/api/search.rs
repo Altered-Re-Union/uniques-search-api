@@ -14,8 +14,10 @@ use axum::extract::{DefaultBodyLimit, RawQuery, State};
 use axum::routing::get;
 use axum::{Json, Router};
 use index_core::bitmap::EffectLine;
+use index_core::faction_index::Faction;
 use index_core::idgd_catalog::IdGdCatalogEntry;
 use index_core::nonunique::{canonical_keyword, NonUniquePrintMeta};
+use index_core::set_code::references_for_display_code;
 use index_core::stat_index::StatField;
 use roaring::RoaringBitmap;
 use serde::Serialize;
@@ -189,18 +191,10 @@ impl SearchRequest {
     }
 
     fn to_cards_request(&self) -> Option<CardsRequest> {
-        let factions: Vec<index_core::faction_index::Faction> = self
+        let factions: Vec<Faction> = self
             .factions
             .iter()
-            .filter_map(|f| match f.as_str() {
-                "AX" => Some(index_core::faction_index::Faction::Ax),
-                "BR" => Some(index_core::faction_index::Faction::Br),
-                "LY" => Some(index_core::faction_index::Faction::Ly),
-                "MU" => Some(index_core::faction_index::Faction::Mu),
-                "OR" => Some(index_core::faction_index::Faction::Or),
-                "YZ" => Some(index_core::faction_index::Faction::Yz),
-                _ => None,
-            })
+            .filter_map(|f| Faction::ALL.into_iter().find(|fac| fac.reference() == f.as_str()))
             .collect();
         if !self.factions.is_empty() && factions.is_empty() {
             return None;
@@ -208,21 +202,13 @@ impl SearchRequest {
         let sets: Vec<String> = self
             .sets
             .iter()
-            .flat_map(|s| match s.to_ascii_uppercase().as_str() {
-                "BTG" => vec!["CORE".to_string(), "COREKS".to_string()],
-                "TBF" => vec!["ALIZE".to_string()],
-                "WFM" => vec!["BISE".to_string()],
-                "SKY" => vec!["CYCLONE".to_string()],
-                "SDU" => vec!["DUSTER".to_string()],
-                "SDUCB" => vec!["DUSTERCB".to_string()],
-                "SDUOP" => vec!["DUSTEROP".to_string()],
-                "SDUTOP" => vec!["DUSTERTOP".to_string()],
-                "ROC" => vec!["EOLE".to_string()],
-                "ROCCB" => vec!["EOLECB".to_string()],
-                "ROCOP" => vec!["EOLEOP".to_string()],
-                "ROCTOP" => vec!["EOLETOP".to_string()],
-                "NEJ" => vec!["FUGUE".to_string()],
-                other => vec![other.to_string()],
+            .flat_map(|s| {
+                let refs = references_for_display_code(s);
+                if refs.is_empty() {
+                    vec![s.to_ascii_uppercase()]
+                } else {
+                    refs.into_iter().map(str::to_string).collect()
+                }
             })
             .collect();
         Some(CardsRequest {
