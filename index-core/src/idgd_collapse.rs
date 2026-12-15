@@ -209,19 +209,6 @@ pub fn remap_cards_bin_file(path: &Path, remap: &BTreeMap<u32, u32>) -> Result<(
     Ok(())
 }
 
-fn load_bitmap(path: &Path) -> Result<RoaringBitmap> {
-    let bytes = fs::read(path)?;
-    Ok(RoaringBitmap::deserialize_from(&bytes[..])?)
-}
-
-fn write_bitmap(path: &Path, bitmap: &RoaringBitmap) -> Result<u64> {
-    let mut bytes = Vec::new();
-    bitmap.serialize_into(&mut bytes)?;
-    let len = bytes.len() as u64;
-    fs::write(path, bytes)?;
-    Ok(len)
-}
-
 /// Collapse duplicate-text idGd bitmaps on disk after merge; returns merge-time remap.
 pub fn collapse_merged_id_gd_on_disk(
     out: &Path,
@@ -258,17 +245,17 @@ pub fn collapse_merged_id_gd_on_disk(
 
         let alias_whole = id_gd_dir.join(format!("{alias}.roar"));
         if alias_whole.exists() {
-            let alias_bmp = load_bitmap(&alias_whole)?;
+            let alias_bmp = crate::roar_io::read_roar(&alias_whole)?;
             let canonical_whole = id_gd_dir.join(format!("{canonical}.roar"));
             let mut canonical_bmp = if canonical_whole.exists() {
-                load_bitmap(&canonical_whole)?
+                crate::roar_io::read_roar(&canonical_whole)?
             } else {
                 RoaringBitmap::new()
             };
             canonical_bmp |= alias_bmp;
-            let bytes = write_bitmap(&canonical_whole, &canonical_bmp)?;
+            let bytes = crate::roar_io::write_roar(&canonical_whole, &canonical_bmp)?;
             sizes.insert(canonical, bytes);
-            let _ = fs::remove_file(&alias_whole);
+            remove_file_if_exists(&alias_whole)?;
         }
         sizes.remove(&alias);
 
@@ -277,16 +264,16 @@ pub fn collapse_merged_id_gd_on_disk(
             if !alias_path.exists() {
                 continue;
             }
-            let alias_bmp = load_bitmap(&alias_path)?;
+            let alias_bmp = crate::roar_io::read_roar(&alias_path)?;
             let canonical_path = id_gd_dir.join(format!("{canonical}_{}.roar", line.suffix()));
             let mut canonical_bmp = if canonical_path.exists() {
-                load_bitmap(&canonical_path)?
+                crate::roar_io::read_roar(&canonical_path)?
             } else {
                 RoaringBitmap::new()
             };
             canonical_bmp |= alias_bmp;
-            write_bitmap(&canonical_path, &canonical_bmp)?;
-            let _ = fs::remove_file(&alias_path);
+            crate::roar_io::write_roar(&canonical_path, &canonical_bmp)?;
+            remove_file_if_exists(&alias_path)?;
         }
 
         if let Some(alias_meta) = meta.remove(&alias) {
@@ -304,6 +291,14 @@ pub fn collapse_merged_id_gd_on_disk(
     remap_cards_bin_file(&out.join("cards.bin"), &remap)?;
 
     Ok(remap)
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
 }
 
 /// Union `duplicated_id_gd` from source catalogs and apply merge-time collapse remap.
@@ -383,7 +378,6 @@ pub fn write_idgd_catalog(
         let (element_type, translations, flags) = meta
             .get(&id_gd)
             .cloned()
-            .map(|(et, tr, f)| (et, tr, f))
             .unwrap_or_else(|| {
                 (
                     "UNKNOWN".to_string(),
@@ -392,7 +386,7 @@ pub fn write_idgd_catalog(
                 )
             });
         let bmp_path = id_gd_dir.join(format!("{id_gd}.roar"));
-        let bmp = load_bitmap(&bmp_path)?;
+        let bmp = crate::roar_io::read_roar(&bmp_path)?;
 
         let line_meta = |line: EffectLine| -> Result<Option<BitmapMeta>> {
             let file = format!("{id_gd}_{}.roar", line.suffix());
@@ -400,13 +394,13 @@ pub fn write_idgd_catalog(
             if !path.exists() {
                 return Ok(None);
             }
-            let bmp = load_bitmap(&path)?;
+            let bmp = crate::roar_io::read_roar(&path)?;
             if bmp.is_empty() {
                 return Ok(None);
             }
             let bytes = fs::metadata(&path)
                 .with_context(|| format!("stat {}", path.display()))?
-                .len() as u64;
+                .len();
             Ok(Some(BitmapMeta {
                 card_count: bmp.len(),
                 bitmap_bytes: bytes,
@@ -446,12 +440,9 @@ pub struct DedupAbilitiesSummary {
     pub id_gd_after: usize,
 }
 
-fn catalog_to_meta_and_sizes(
-    catalog: &IdGdCatalog,
-) -> (
-    BTreeMap<u32, (String, BTreeMap<String, LocaleText>, EffectRegionFlags)>,
-    BTreeMap<u32, u64>,
-) {
+type IdGdMetaMap = BTreeMap<u32, (String, BTreeMap<String, LocaleText>, EffectRegionFlags)>;
+
+fn catalog_to_meta_and_sizes(catalog: &IdGdCatalog) -> (IdGdMetaMap, BTreeMap<u32, u64>) {
     let mut meta = BTreeMap::new();
     let mut sizes = BTreeMap::new();
     for entry in &catalog.entries {

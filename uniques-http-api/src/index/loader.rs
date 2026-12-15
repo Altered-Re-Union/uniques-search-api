@@ -14,7 +14,6 @@ use index_core::idgd_catalog::IdGdCatalog;
 use index_core::path::ParsedCardPath;
 use index_core::stat_index::StatField;
 use roaring::RoaringBitmap;
-use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::collections::CollectionStore;
@@ -44,52 +43,7 @@ pub use storage::IndexStorage;
 
 use storage::{read_json, read_roar, read_roar_id_gd};
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct IndexManifest {
-    pub version: u32,
-    pub set: String,
-    #[serde(default)]
-    pub kind: Option<String>,
-    pub built_at_secs: u64,
-    pub card_count: u32,
-    pub id_gd_count: u64,
-    pub total_bit_span: u32,
-    pub family_count: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StatsSummary {
-    pub version: u32,
-    pub set: String,
-    pub total_cards_indexed: u32,
-    pub fields: Vec<StatFieldSummary>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct StatFieldSummary {
-    pub field: String,
-    pub element_reference: String,
-    pub counts: BTreeMap<u8, u64>,
-    pub bitmap_dir: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FactionsSummary {
-    pub version: u32,
-    pub set: String,
-    pub total_cards_indexed: u32,
-    pub source: String,
-    pub factions: Vec<FactionSummary>,
-    pub unknown_count: u64,
-    pub bitmap_dir: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FactionSummary {
-    pub reference: String,
-    pub card_count: u64,
-    pub bitmap_file: String,
-}
+pub use index_core::schema::{FactionsSummary, IndexManifest, StatsSummary};
 
 pub const SET_CORE: &str = "CORE";
 pub const SET_COREKS: &str = "COREKS";
