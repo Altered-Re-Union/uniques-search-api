@@ -68,7 +68,7 @@ impl AppState {
     }
 
     /// Atomically commit an assembled snapshot under the write lock iff its effective
-    /// `built_at_secs` is strictly newer than the currently active
+    /// `built_at_secs` (`max(unique, nonunique)`) is strictly newer than the currently active
     /// snapshot.
     pub(crate) fn commit_assembled_if_newer(&self, snapshot: QuerySnapshot) -> Option<(u64, u64)> {
         let mut guard = self.query.write().expect("query lock poisoned");

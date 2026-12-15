@@ -135,8 +135,16 @@ impl IdGdCatalogBuilder {
         }
         let duplicated = crate::idgd_collapse::duplicated_id_gd_from_remap(remap);
 
-        for alias in remap.keys() {
-            self.entries.remove(alias);
+        for (&alias, &canonical) in remap {
+            if alias == canonical {
+                continue;
+            }
+            if let Some(removed) = self.entries.remove(&alias) {
+                if let Some(target) = self.entries.get_mut(&canonical) {
+                    target.seen_main |= removed.seen_main;
+                    target.seen_echo |= removed.seen_echo;
+                }
+            }
         }
 
         for (canonical, dups) in duplicated {
@@ -255,5 +263,32 @@ mod tests {
         let merged = EffectRegionFlags::merge([&a, &b]);
         assert!(merged.is_main);
         assert!(merged.is_echo);
+    }
+
+    #[test]
+    fn apply_collapse_remap_merges_seen_main_and_echo_flags_into_canonical() {
+        let mut builder = IdGdCatalogBuilder::new();
+        builder.record_effect_line(10, EffectLine::M1);
+        builder.record_effect_line(20, EffectLine::Ec);
+
+        let remap = std::collections::BTreeMap::from([(20u32, 10u32)]);
+        builder.apply_collapse_remap(&remap);
+
+        let mut bitmaps = BitmapStore::new();
+        bitmaps.insert(10, 0);
+        let mut per_line = PerLineBitmapStore::new();
+        per_line.insert(10, EffectLine::M1, 0);
+        per_line.insert(10, EffectLine::Ec, 0);
+
+        let cat = builder.build("TEST", &bitmaps, &BTreeMap::new(), &per_line, &BTreeMap::new());
+        assert_eq!(cat.entries.len(), 1);
+        let entry = &cat.entries[0];
+        assert_eq!(entry.id_gd, 10);
+        assert!(entry.is_main);
+        assert!(
+            entry.is_echo,
+            "seen_echo from collapsed alias 20 must be OR-merged into canonical 10"
+        );
+        assert_eq!(entry.duplicated_id_gd, vec![20]);
     }
 }

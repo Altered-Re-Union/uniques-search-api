@@ -10,7 +10,7 @@ use crate::formats::{load_format_index, FormatIndex};
 use crate::http::api::cards::CardV2;
 use crate::index::{
     card_v2_from_index, enrich_unique_card_v2, nonunique_card_v2, subtype_names_from_index,
-    CardResolveError, NonUniqueQueryIndex, QueryError, UniquesIndex,
+    CardResolveError, NonUniqueQueryIndex, QueryError, UnifiedEffectIndex, UniquesIndex,
 };
 
 #[derive(Debug, Clone)]
@@ -41,13 +41,16 @@ pub struct QuerySnapshot {
     pub families: Arc<BTreeMap<i64, FamilyCatalogEntry>>,
     pub formats: Arc<FormatIndex>,
     pub collections: CollectionStore,
+    /// Deep unified effect index (canonical `idGd` types, pre-canonicalized non-unique per-line
+    /// bitmaps, pre-serialized `/api/v2/effects` body, and reachability).
+    pub effects: Arc<UnifiedEffectIndex>,
     /// Precomputed `CardSubTypeReference` -> localized names map, built once per snapshot.
     pub subtype_names: Arc<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 impl QuerySnapshot {
     /// Single assembly seam for turning a loaded index bundle into a fully bound `QuerySnapshot`:
-    /// binds artist credits, families, formats,
+    /// binds artist credits, families, localized effect-text keywords, formats, unified effects,
     /// and derived lookup caches so unbound snapshots are unrepresentable.
     pub fn assemble(
         mut bundle: crate::index::loader::LoadedIndexBundle,
@@ -57,16 +60,19 @@ impl QuerySnapshot {
     ) -> Result<Self> {
         bundle.bind_artist_credits(artists_settings)?;
         let crate::index::loader::LoadedIndexBundle {
-            index,
+            mut index,
             mut nonunique,
             families,
             ..
         } = bundle;
         if let Some(ref mut nu) = nonunique {
             nu.bind_families(&families);
+            if !nu.keywords_i18n.is_empty() {
+                index.bind_effect_text_keywords(&nu.keywords_i18n);
+            }
         }
         let formats = match formats_settings.filter(|f| f.is_enabled()) {
-            Some(settings) => Arc::new(load_format_index(&index, settings)),
+            Some(settings) => Arc::new(load_format_index(&index, nonunique.as_ref(), settings)),
             None => Arc::new(FormatIndex::empty()),
         };
         Ok(Self::from_parts(
@@ -78,7 +84,7 @@ impl QuerySnapshot {
         ))
     }
 
-    /// Assemble a `QuerySnapshot` from already-bound parts, always deriving
+    /// Assemble a `QuerySnapshot` from already-bound parts, always deriving `effects` and
     /// `subtype_names` in one place.
     pub(crate) fn from_parts(
         index: Arc<UniquesIndex>,
@@ -87,21 +93,35 @@ impl QuerySnapshot {
         formats: Arc<FormatIndex>,
         collections: CollectionStore,
     ) -> Self {
-        let subtype_names = Arc::new(subtype_names_from_index(index.as_ref()));
+        let effects = Arc::new(UnifiedEffectIndex::build(index.as_ref(), nonunique.as_deref()));
+        let mut subtype_names = subtype_names_from_index(index.as_ref());
+        if let Some(nu) = nonunique.as_deref() {
+            for (sub_ref, locs) in &nu.subtypes_i18n {
+                let entry = subtype_names.entry(sub_ref.clone()).or_default();
+                for (loc, name) in locs {
+                    entry.entry(loc.clone()).or_insert_with(|| name.clone());
+                }
+            }
+        }
+        let subtype_names = Arc::new(subtype_names);
         Self {
             index,
             nonunique,
             families,
             formats,
             collections,
+            effects,
             subtype_names,
         }
     }
 
-    /// Effective build timestamp of this snapshot (the unique index's `built_at_secs`), used to
-    /// order hot-reload commits.
+    /// Effective build timestamp across the unique and optional non-unique indexes so
+    /// non-unique-only rebuilds trigger and commit hot-reloads cleanly.
     pub fn effective_built_at_secs(&self) -> u64 {
-        self.index.manifest.built_at_secs
+        self.index
+            .manifest
+            .built_at_secs
+            .max(self.nonunique.as_deref().map_or(0, |nu| nu.built_at_secs))
     }
 
     /// Hydrate one unique `CardV2` by bit index, enriched with unified-search metadata
@@ -131,6 +151,8 @@ impl QuerySnapshot {
             print_index,
             &self.families,
             &self.subtype_names,
+            self.formats.as_ref(),
+            self.index.id_gd_aliases(),
         )
     }
 

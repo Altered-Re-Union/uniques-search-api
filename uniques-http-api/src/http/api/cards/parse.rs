@@ -4,16 +4,16 @@ use url::form_urlencoded;
 
 use index_core::faction_index::Faction;
 
-use crate::collections::CollectionStore;
+use crate::collections::{validate_collection_id, CollectionStore};
 use crate::formats::{FormatIndex, FormatResolveError};
 use crate::http::api::error::{bad_request, collection_not_loaded, internal_server_error, ApiResult};
-use crate::collections::validate_collection_id;
 use crate::index::UniquesIndex;
 use super::models::{
     AbilityFilters, CardsRequest, CardsSort, CompareOp, CostPredicate, CostRelation,
     EffectCombineMode, EffectSlotFilter, IdGdSelector, SortDir, SortField,
 };
 
+pub(crate) const UNIQUE_MAX_MAIN_LINES: u8 = 3;
 
 pub(crate) type QueryMultiMap = HashMap<String, Vec<String>>;
 
@@ -25,7 +25,7 @@ pub(crate) fn parse_query_multimap(query: Option<&str>) -> ApiResult<QueryMultiM
 
     for (k, v) in form_urlencoded::parse(query.as_bytes()) {
         out.entry(k.into_owned())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(v.into_owned());
     }
     Ok(out)
@@ -35,8 +35,37 @@ pub(crate) fn get_first<'a>(params: &'a QueryMultiMap, key: &str) -> Option<&'a 
     params.get(key)?.first().map(|s| s.as_str())
 }
 
+pub(crate) fn get_first_nonempty<'a>(params: &'a QueryMultiMap, key: &str) -> Option<&'a str> {
+    params
+        .get(key)?
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+}
+
 pub(crate) fn has_any(params: &QueryMultiMap, key: &str) -> bool {
     params.get(key).is_some_and(|v| v.iter().any(|s| !s.trim().is_empty()))
+}
+
+/// Parse the `debug_bga_trigram` query flag consistently across `/api/v2/card/{ref}`,
+/// `/api/v2/cards`, and `/api/v2/search`:
+/// - absent -> `false`
+/// - bare (`?debug_bga_trigram` or `?debug_bga_trigram=`) -> `true`
+/// - explicit `"false"` or `"0"` (case-insensitive, last non-empty value wins) -> `false`
+/// - any other value (`"true"`, `"1"`, ...) -> `true`
+pub(crate) fn parse_debug_bga_trigram(params: &QueryMultiMap) -> bool {
+    let Some(values) = params.get("debug_bga_trigram") else {
+        return false;
+    };
+    let last_nonempty = values
+        .iter()
+        .rev()
+        .map(|v| v.trim())
+        .find(|v| !v.is_empty());
+    match last_nonempty {
+        None => true,
+        Some(v) => !v.eq_ignore_ascii_case("false") && v != "0",
+    }
 }
 
 pub(crate) fn parse_collection(params: &QueryMultiMap) -> Option<String> {
@@ -144,12 +173,13 @@ pub(crate) fn parse_request(
         ));
     }
 
-    let mut filters = AbilityFilters::default();
-    filters.effects = parse_effect_slots(params)?;
-    filters.effect_mode = parse_effect_mode(params)?;
-    filters.support_t = parse_id_list(params, "support[t]")?;
-    filters.support_c = parse_id_list(params, "support[c]")?;
-    filters.support_o = parse_id_list(params, "support[o]")?;
+    let filters = AbilityFilters {
+        effects: parse_effect_slots(params)?,
+        effect_mode: parse_effect_mode(params)?,
+        support_t: parse_id_list(params, "support[t]")?,
+        support_c: parse_id_list(params, "support[c]")?,
+        support_o: parse_id_list(params, "support[o]")?,
+    };
 
     let factions = parse_factions(params)?;
     let sets = parse_sets(params)?;
@@ -174,7 +204,7 @@ pub(crate) fn parse_request(
     let artists = parse_artists(params);
     let sort = parse_sort(params)?;
     let q = parse_q(params);
-    let debug_bga_trigram = params.contains_key("debug_bga_trigram");
+    let debug_bga_trigram = parse_debug_bga_trigram(params);
     let with_families = params.contains_key("withFamilies");
 
     validate_idgd_types(state, &filters)?;
@@ -367,8 +397,18 @@ enum EffectFieldSelector {
     MatchCount,
 }
 
-/// Parses `effect[N][t|c|o|matchCount]` keys into ordered slots (sparse indices allowed).
+/// Parses `effect[N][t|c|o|matchCount]` keys into ordered slots (sparse indices allowed),
+/// capping `matchCount` at `UNIQUE_MAX_MAIN_LINES` (`3`) for unique-only `/api/v2/cards`.
 pub(crate) fn parse_effect_slots(params: &QueryMultiMap) -> ApiResult<Vec<EffectSlotFilter>> {
+    parse_effect_slots_with_max(params, UNIQUE_MAX_MAIN_LINES)
+}
+
+/// Parses `effect[N][t|c|o|matchCount]` keys into ordered slots (sparse indices allowed),
+/// allowing `matchCount` in `1..=max_match_count`.
+pub(crate) fn parse_effect_slots_with_max(
+    params: &QueryMultiMap,
+    max_match_count: u8,
+) -> ApiResult<Vec<EffectSlotFilter>> {
     let mut by_index: BTreeMap<u32, EffectSlotFilter> = BTreeMap::new();
 
     for key in params.keys() {
@@ -389,7 +429,7 @@ pub(crate) fn parse_effect_slots(params: &QueryMultiMap) -> ApiResult<Vec<Effect
                 }
             }
             EffectFieldSelector::MatchCount => {
-                slot.match_count = parse_match_count(params, key)?;
+                slot.match_count = parse_match_count_with_max(params, key, max_match_count)?;
             }
         }
     }
@@ -400,14 +440,19 @@ pub(crate) fn parse_effect_slots(params: &QueryMultiMap) -> ApiResult<Vec<Effect
         .collect())
 }
 
-fn parse_match_count(params: &QueryMultiMap, key: &str) -> ApiResult<u8> {
+pub(crate) fn parse_match_count_with_max(
+    params: &QueryMultiMap,
+    key: &str,
+    max_match_count: u8,
+) -> ApiResult<u8> {
+    let max = max_match_count.max(1);
     let raw = get_first(params, key).unwrap_or("1").trim();
     let value = raw
         .parse::<u8>()
         .map_err(|_| bad_request(format!("invalid {key} value '{raw}'")))?;
-    if !(1..=3).contains(&value) {
+    if !(1..=max).contains(&value) {
         return Err(bad_request(format!(
-            "invalid {key} value '{raw}': expected 1, 2, or 3"
+            "invalid {key} value '{raw}': expected integer in 1..={max}"
         )));
     }
     Ok(value)
@@ -417,9 +462,6 @@ fn parse_match_count(params: &QueryMultiMap, key: &str) -> ApiResult<u8> {
 fn parse_effect_param_key(key: &str) -> ApiResult<Option<(u32, EffectFieldSelector)>> {
     const PREFIX: &str = "effect[";
     if !key.starts_with(PREFIX) {
-        return Ok(None);
-    }
-    if key == "effectMode" {
         return Ok(None);
     }
 
@@ -538,7 +580,7 @@ pub(crate) fn parse_sets(params: &QueryMultiMap) -> ApiResult<Vec<String>> {
             for part in v.split(',') {
                 let s = part.trim();
                 if !s.is_empty() {
-                    codes.push(s.to_string());
+                    codes.push(s.to_ascii_uppercase());
                 }
             }
         }
@@ -548,13 +590,13 @@ pub(crate) fn parse_sets(params: &QueryMultiMap) -> ApiResult<Vec<String>> {
             for part in v.split(',') {
                 let s = part.trim();
                 if !s.is_empty() {
-                    codes.push(s.to_string());
+                    codes.push(s.to_ascii_uppercase());
                 }
             }
         }
     }
 
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for code in codes {
         if !out.contains(&code) {
             out.push(code);
@@ -625,10 +667,9 @@ pub(crate) fn parse_cost_predicate(params: &QueryMultiMap, base: &str) -> ApiRes
     }
 
     if has_exact {
-        let v = get_first(params, exact_key).unwrap_or_default().trim();
-        if v.is_empty() {
+        let Some(v) = get_first_nonempty(params, exact_key) else {
             return Ok(None);
-        }
+        };
         return Ok(Some(CostPredicate::Exact(parse_cost_u8(base, v)?)));
     }
 
@@ -646,11 +687,7 @@ pub(crate) fn parse_cost_predicate(params: &QueryMultiMap, base: &str) -> ApiRes
         (&lt_key, CompareOp::Lt),
         (&lte_key, CompareOp::Lte),
     ] {
-        if let Some(v) = get_first(params, key) {
-            let v = v.trim();
-            if v.is_empty() {
-                continue;
-            }
+        if let Some(v) = get_first_nonempty(params, key) {
             bounds.push((op, parse_cost_u8(key, v)?));
         }
     }
@@ -762,57 +799,12 @@ pub(crate) fn parse_artists(params: &QueryMultiMap) -> Vec<String> {
 }
 
 pub(crate) fn validate_idgd_types(state: &UniquesIndex, filters: &AbilityFilters) -> ApiResult<()> {
-    let mut types: BTreeMap<u32, &str> = BTreeMap::new();
-    for entry in &state.idgd_catalog().entries {
-        types.insert(entry.id_gd, entry.element_type.as_str());
-    }
-
-    for slot in &filters.effects {
-        for (key_suffix, selector, ids) in [
-            ("[t]", IdGdSelector::T, &slot.t),
-            ("[c]", IdGdSelector::C, &slot.c),
-            ("[o]", IdGdSelector::O, &slot.o),
-        ] {
-            let key = format!("effect[{}]{key_suffix}", slot.index);
-            for &id in ids.iter() {
-                let resolved = state.resolve_id_gd(id);
-                let Some(actual) = types.get(&resolved).copied() else {
-                    return Err(bad_request(format!(
-                        "{key} contains unknown idGd {id} (not present in idgd_catalog)"
-                    )));
-                };
-                let expected = selector.expected_type();
-                if actual != expected {
-                    return Err(bad_request(format!(
-                        "{key} contains idGd {id} of type {actual}, expected {expected}"
-                    )));
-                }
-            }
-        }
-    }
-
-    for (key, selector, ids) in [
-        ("support[t]", IdGdSelector::T, &filters.support_t),
-        ("support[c]", IdGdSelector::C, &filters.support_c),
-        ("support[o]", IdGdSelector::O, &filters.support_o),
-    ] {
-        for &id in ids.iter() {
-            let resolved = state.resolve_id_gd(id);
-            let Some(actual) = types.get(&resolved).copied() else {
-                return Err(bad_request(format!(
-                    "{key} contains unknown idGd {id} (not present in idgd_catalog)"
-                )));
-            };
-            let expected = selector.expected_type();
-            if actual != expected {
-                return Err(bad_request(format!(
-                    "{key} contains idGd {id} of type {actual}, expected {expected}"
-                )));
-            }
-        }
-    }
-
-    Ok(())
+    crate::index::unified_effects::validate_ability_filters(
+        filters,
+        state.id_gd_aliases(),
+        |id| state.idgd_entry(id).map(|e| e.element_type.as_str()),
+    )
+    .map_err(|e| bad_request(e.message()))
 }
 pub(crate) fn parse_u32(field: &str, s: &str) -> ApiResult<u32> {
     s.parse::<u32>()
@@ -897,6 +889,11 @@ mod tests {
         params2.insert("set".to_string(), vec!["CORE,COREKS".to_string()]);
         let req2 = parse_request(state.index().as_ref(), state.formats().as_ref(), false, &state.snapshot().collections, &params2).unwrap();
         assert_eq!(req2.sets.len(), 2);
+
+        let mut params3: QueryMultiMap = HashMap::new();
+        params3.insert("set".to_string(), vec!["core,CORE".to_string()]);
+        let req3 = parse_request(state.index().as_ref(), state.formats().as_ref(), false, &state.snapshot().collections, &params3).unwrap();
+        assert_eq!(req3.sets, vec![SET_CORE.to_string()]);
     }
 
     #[test]
@@ -1159,6 +1156,7 @@ mod tests {
                 },
             )]),
             manifest_versions: BTreeMap::from([(id.to_string(), 1)]),
+            rules_digest: None,
         }
     }
 
@@ -1233,6 +1231,9 @@ mod tests {
             FormatLoadStatus::Ready {
                 negated: false,
                 bitmap: RoaringBitmap::new(),
+                nonunique_bitmap: RoaringBitmap::new(),
+                allow_all_nonuniques: false,
+                nonunique_excluded: RoaringBitmap::new(),
             },
         );
         let mut params: QueryMultiMap = HashMap::new();
@@ -1429,6 +1430,66 @@ mod tests {
         assert!(!flag("").unwrap());
         assert!(!parse_has_zero_power(&HashMap::new()).unwrap());
         assert_eq!(flag("maybe").unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn debug_bga_trigram_helper_handles_bare_and_explicit_booleans() {
+        let check = |vals: Option<Vec<&str>>| {
+            let mut p: QueryMultiMap = HashMap::new();
+            if let Some(v) = vals {
+                p.insert(
+                    "debug_bga_trigram".to_string(),
+                    v.into_iter().map(str::to_string).collect(),
+                );
+            }
+            parse_debug_bga_trigram(&p)
+        };
+        assert!(!check(None));
+        assert!(check(Some(vec![""])));
+        assert!(check(Some(vec!["  "])));
+        assert!(check(Some(vec!["1"])));
+        assert!(check(Some(vec!["true"])));
+        assert!(!check(Some(vec!["false"])));
+        assert!(!check(Some(vec!["FALSE"])));
+        assert!(!check(Some(vec!["0"])));
+        assert!(!check(Some(vec!["1", "false"])));
+        assert!(check(Some(vec!["false", "1"])));
+    }
+
+    #[test]
+    fn parse_cost_predicate_skips_leading_empty_duplicate_value() {
+        let mut params: QueryMultiMap = HashMap::new();
+        params.insert(
+            "mainCost".to_string(),
+            vec!["".to_string(), "3".to_string()],
+        );
+        match parse_cost_predicate(&params, "mainCost").unwrap() {
+            Some(CostPredicate::Exact(3)) => {}
+            other => panic!("expected Exact(3), got {other:?}"),
+        }
+
+        let mut range_params: QueryMultiMap = HashMap::new();
+        range_params.insert(
+            "mainCost[gte]".to_string(),
+            vec!["  ".to_string(), "2".to_string()],
+        );
+        match parse_cost_predicate(&range_params, "mainCost").unwrap() {
+            Some(CostPredicate::RangeBounds(b)) => assert_eq!(b, vec![(CompareOp::Gte, 2)]),
+            other => panic!("expected RangeBounds([(Gte, 2)]), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_effect_slots_with_max_supports_four_main_lines() {
+        let mut params: QueryMultiMap = HashMap::new();
+        params.insert("effect[0][t]".to_string(), vec!["24".to_string()]);
+        params.insert("effect[0][matchCount]".to_string(), vec!["4".to_string()]);
+        let slots = parse_effect_slots_with_max(&params, 4).unwrap();
+        assert_eq!(slots[0].match_count, 4);
+        assert_eq!(
+            parse_effect_slots_with_max(&params, 3).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
     }
 }
 

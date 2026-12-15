@@ -15,9 +15,9 @@ use crate::index::UniquesIndex;
 
 use super::error::{QueryError, QueryResult};
 use crate::http::api::cards::models::{
-    CardAbilityElementV2, CardAbilityKind, CardAbilityV2, CardFaction, CardRarityV2, CardSetV2, CardSubTypeV2, CardTypeV2, CardV2, CardsRequest,
-    CardsSort, CompareOp, CostPredicate, CostRelation, EffectCombineMode, FamilyMatchV2, SortDir,
-    SortField,
+    CardAbilityElementV2, CardAbilityKind, CardAbilityV2, CardFaction, CardRarityV2, CardSetV2,
+    CardSubTypeV2, CardTypeV2, CardV2, CardsRequest, CardsSort, CompareOp, CostPredicate,
+    CostRelation, EffectCombineMode, FamilyMatchV2, SortDir, SortField,
 };
 
 pub(crate) fn build_bitmap(
@@ -75,7 +75,12 @@ pub(crate) fn build_bitmap(
     }
 
     if !req.refs.is_empty() {
-        let ref_slices: Vec<&str> = req.refs.iter().map(String::as_str).collect();
+        let normalized: Vec<String> = req
+            .refs
+            .iter()
+            .map(|r| r.trim().to_ascii_uppercase())
+            .collect();
+        let ref_slices: Vec<&str> = normalized.iter().map(String::as_str).collect();
         groups.push(index_core::build_bitmap_from_ref_strs_lenient(
             state.catalog(),
             &ref_slices,
@@ -262,7 +267,8 @@ fn collector_number_bitmap(state: &UniquesIndex, collector_numbers: &[String]) -
 /// `q`'s single OR'd group: name substring, exact reference, exact collector number.
 fn unified_search_bitmap(state: &UniquesIndex, q: &str) -> RoaringBitmap {
     let mut out = state.name_search_index().bitmap_for_contains(state.catalog(), q);
-    out |= index_core::build_bitmap_from_ref_strs_lenient(state.catalog(), &[q]);
+    let norm_ref = q.trim().to_ascii_uppercase();
+    out |= index_core::build_bitmap_from_ref_strs_lenient(state.catalog(), &[norm_ref.as_str()]);
     for card_index in state.resolve_card_indices_by_collector_number(q) {
         out.insert(card_index);
     }
@@ -400,13 +406,19 @@ fn bitmap_intersect_buckets_on_line(
 ) -> Option<RoaringBitmap> {
     let mut groups: Vec<RoaringBitmap> = Vec::new();
     if !triggers.is_empty() {
-        groups.push(bitmap_line_any_ids(state, line, triggers));
+        groups.push(crate::index::unified_effects::union_unique_on_line(
+            state, line, triggers,
+        ));
     }
     if !conditions.is_empty() {
-        groups.push(bitmap_line_any_ids(state, line, conditions));
+        groups.push(crate::index::unified_effects::union_unique_on_line(
+            state, line, conditions,
+        ));
     }
     if !outputs.is_empty() {
-        groups.push(bitmap_line_any_ids(state, line, outputs));
+        groups.push(crate::index::unified_effects::union_unique_on_line(
+            state, line, outputs,
+        ));
     }
     let mut it = groups.into_iter();
     let mut bmp = it.next()?;
@@ -414,23 +426,6 @@ fn bitmap_intersect_buckets_on_line(
         bmp &= g;
     }
     Some(bmp)
-}
-
-fn bitmap_line_any_ids(state: &UniquesIndex, line: EffectLine, ids: &[u32]) -> RoaringBitmap {
-    let mut out = RoaringBitmap::new();
-    for &id in ids {
-        out |= bitmap_line(state, line, id);
-    }
-    out
-}
-
-fn bitmap_line(state: &UniquesIndex, line: EffectLine, id_gd: u32) -> RoaringBitmap {
-    let resolved = state.resolve_id_gd(id_gd);
-    state
-        .id_gd_per_line()
-        .get(&(resolved, line))
-        .cloned()
-        .unwrap_or_else(RoaringBitmap::new)
 }
 
 pub(crate) fn card_v2_from_index(
@@ -451,7 +446,10 @@ pub(crate) fn card_v2_from_index(
         .family_for_bit(card_index)
         .map_err(|e| QueryError::invalid(format!("family lookup for card_index {card_index}: {e}")))?;
 
-    let faction_code = faction_from_code(view.faction_code());
+    let faction_code = Faction::from_faction_code(view.faction_code())
+        .map(Faction::reference)
+        .unwrap_or("UN")
+        .to_string();
     let faction_name = index_core::faction_display_name(&faction_code)
         .unwrap_or("")
         .to_string();
@@ -558,8 +556,11 @@ pub fn nonunique_card_v2(
     print_index: u32,
     families: &BTreeMap<i64, FamilyCatalogEntry>,
     subtype_names: &BTreeMap<String, BTreeMap<String, String>>,
+    formats: &FormatIndex,
+    aliases: &index_core::idgd_collapse::IdGdAliasMap,
 ) -> Option<CardV2> {
     let reference = nu.reference_for(print_index)?.to_string();
+    let legal_formats = formats.nonunique_legal_formats(print_index);
     if let Some(meta) = nu.print_for(print_index) {
         let fam = families.get(&meta.card_family_id);
         let name = fam.map(|f| f.name.clone()).unwrap_or_default();
@@ -600,6 +601,7 @@ pub fn nonunique_card_v2(
                 }),
             })
             .collect();
+        let abilities = build_nonunique_abilities(nu, &meta.abilities, aliases);
 
         Some(CardV2 {
             reference,
@@ -633,9 +635,9 @@ pub fn nonunique_card_v2(
             is_suspended: Some(meta.is_suspended),
             permanent: meta.permanent,
             reserve: meta.reserve,
-            legal_formats: None,
+            legal_formats,
             debug_bga_trigram: None,
-            abilities: Vec::new(),
+            abilities,
         })
     } else {
         // Fallback when legacy index lacks `prints.json`.
@@ -709,11 +711,67 @@ pub fn nonunique_card_v2(
             is_suspended: Some(nu.suspended.contains(print_index)),
             permanent: None,
             reserve: None,
-            legal_formats: None,
+            legal_formats,
             debug_bga_trigram: None,
             abilities: Vec::new(),
         })
     }
+}
+
+fn build_nonunique_abilities(
+    nu: &NonUniqueQueryIndex,
+    lines: &[index_core::nonunique::NonUniqueAbilityLine],
+    aliases: &index_core::idgd_collapse::IdGdAliasMap,
+) -> Vec<CardAbilityV2> {
+    let element = |id: Option<u32>| -> Option<CardAbilityElementV2> {
+        let raw_id = id?;
+        let id_gd = aliases.resolve(raw_id);
+        let text = nu
+            .idgd_by_id
+            .get(&raw_id)
+            .or_else(|| nu.idgd_by_id.get(&id_gd))
+            .and_then(|&idx| nu.idgd_catalog.get(idx))
+            .map(|entry| {
+                entry
+                    .translations
+                    .iter()
+                    .filter(|(_, v)| {
+                        !v.trim().is_empty() && !index_core::effect_text::is_empty_sentinel(v)
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(CardAbilityElementV2 { id_gd, text })
+    };
+    let mut main_out = Vec::new();
+    let mut echo_out = Vec::new();
+    for l in lines {
+        let trigger = element(l.trigger);
+        let condition = element(l.condition);
+        let output = element(l.output);
+        if trigger.is_none() && condition.is_none() && output.is_none() {
+            continue;
+        }
+        let ab = CardAbilityV2 {
+            kind: if l.is_echo {
+                CardAbilityKind::Echo
+            } else {
+                CardAbilityKind::Main
+            },
+            line: l.line,
+            trigger,
+            condition,
+            output,
+        };
+        if l.is_echo {
+            echo_out.push(ab);
+        } else {
+            main_out.push(ab);
+        }
+    }
+    main_out.extend(echo_out);
+    main_out
 }
 
 pub fn subtype_names_from_index(index: &UniquesIndex) -> BTreeMap<String, BTreeMap<String, String>> {
@@ -730,7 +788,8 @@ pub fn subtype_names_from_index(index: &UniquesIndex) -> BTreeMap<String, BTreeM
 }
 
 /// `SET-FAMILY-U-UID` (e.g. `BTG-011-U-5`) — `None` if either `set.code` or
-/// `collector_family_number` is missing (older index, or the deferred `cardsdata.rs` path).
+/// `collector_family_number` is missing (e.g. legacy indexes built before collector-number
+/// ingestion).
 fn build_collector_number(family: &index_core::catalog::FamilyEntry, card_index: u32) -> Option<String> {
     let code = family.set.code.as_deref()?;
     let family_collector_number = family.collector_family_number.as_deref()?;
@@ -1069,19 +1128,6 @@ fn window_indices(
     it.take(limit).collect()
 }
 
-fn faction_from_code(code: u8) -> String {
-    match code {
-        1 => "AX",
-        2 => "BR",
-        3 => "LY",
-        4 => "MU",
-        5 => "OR",
-        6 => "YZ",
-        _ => "UN",
-    }
-    .to_string()
-}
-
 fn build_debug_bga_trigram(view: &index_core::compact::CompactCardView<'_>) -> String {
     let mut triplets: Vec<String> = Vec::new();
     for g in 0..3 {
@@ -1119,7 +1165,7 @@ fn build_main_effect_localized(
             if id == 0 {
                 continue;
             }
-            if let Some(entry) = state.idgd_entry(id as u32) {
+            if let Some(entry) = state.idgd_entry(state.resolve_id_gd(id as u32)) {
                 for k in entry.translations.keys() {
                     locales.insert(k.clone(), ());
                 }
@@ -1154,7 +1200,7 @@ fn build_echo_effect_localized(
         if id == 0 {
             continue;
         }
-        if let Some(entry) = state.idgd_entry(id as u32) {
+        if let Some(entry) = state.idgd_entry(state.resolve_id_gd(id as u32)) {
             for k in entry.translations.keys() {
                 locales.insert(k.clone(), ());
             }
@@ -1184,10 +1230,10 @@ fn build_effect_line_localized(
             continue;
         }
         let text = state
-            .idgd_entry(id as u32)
+            .idgd_entry(state.resolve_id_gd(id as u32))
             .map(|entry| pick_translation(&entry.translations, locale))
             .unwrap_or_default();
-        if !text.is_empty() {
+        if !text.is_empty() && !index_core::effect_text::is_empty_sentinel(&text) {
             parts.push(text);
         }
     }
@@ -1227,7 +1273,9 @@ fn build_abilities(
                 entry
                     .translations
                     .iter()
-                    .filter(|(_, t)| !t.text.is_empty())
+                    .filter(|(_, t)| {
+                        !t.text.is_empty() && !index_core::effect_text::is_empty_sentinel(&t.text)
+                    })
                     .map(|(locale, t)| (locale.clone(), t.text.clone()))
                     .collect()
             })
@@ -1762,6 +1810,9 @@ mod tests {
                 status: FormatLoadStatus::Ready {
                     negated: false,
                     bitmap: allowed,
+                    nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: true,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -1800,6 +1851,9 @@ mod tests {
                 status: FormatLoadStatus::Ready {
                     negated: true,
                     bitmap: excluded,
+                    nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: false,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -1866,6 +1920,9 @@ mod tests {
                 status: FormatLoadStatus::Ready {
                     negated: false,
                     bitmap: allowed,
+                    nonunique_bitmap: RoaringBitmap::new(),
+                    allow_all_nonuniques: true,
+                    nonunique_excluded: RoaringBitmap::new(),
                 },
             },
         );
@@ -1977,8 +2034,10 @@ mod tests {
             dir: SortDir::Desc,
         };
         let (pr, _) = page_cards_v2_sorted(state.index().as_ref(), &bmp, None, None, 2, Some(&ref_desc), false).unwrap();
-        assert_eq!(pr[0].reference, "ALT_COREKS_B_AX_01_U_1");
-        assert_eq!(pr[1].reference, "ALT_CORE_B_AX_01_U_1");
+        // Lexicographical reference order: ASCII '_' (95) > 'K' (75), so `ALT_CORE_...` sorts
+        // after `ALT_COREKS_...` in asc and first in desc (matching non-unique reference sort).
+        assert_eq!(pr[0].reference, "ALT_CORE_B_AX_01_U_1");
+        assert_eq!(pr[1].reference, "ALT_COREKS_B_AX_01_U_1");
     }
 
     #[test]
@@ -2377,5 +2436,95 @@ mod tests {
         assert!(card.abilities.is_empty());
         let json = serde_json::to_value(&card).unwrap();
         assert!(json.get("abilities").is_none());
+    }
+
+    #[test]
+    fn main_and_echo_effect_resolve_aliased_id_gd() {
+        use index_core::card::LocaleText;
+        use index_core::catalog::{Catalog, FamilyEntry, FamilySet};
+        use index_core::compact::{encode_record, CompactCardFields};
+        use index_core::idgd_catalog::{IdGdCatalog, IdGdCatalogEntry};
+        use index_core::idgd_collapse::IdGdAliasMap;
+
+        let catalog = Catalog {
+            set: "TEST".to_string(),
+            faction_order: vec!["AX".to_string()],
+            families: vec![FamilyEntry {
+                start_bit: 0,
+                faction: "AX".to_string(),
+                family_number: "01".to_string(),
+                family_id: "AX_01".to_string(),
+                source_set: None,
+                max_unique_id: 1,
+                card_count: 1,
+                first_reference: "ALT_TEST_B_AX_01_U_1".to_string(),
+                name: BTreeMap::from([("en_US".to_string(), "Alias Test".to_string())]),
+                artist: String::new(),
+                card_sub_types: vec![],
+                set: FamilySet {
+                    reference: "TEST".to_string(),
+                    name: "Test".to_string(),
+                    code: Some("TST".to_string()),
+                },
+                card_family_id: None,
+                collector_family_number: Some("001".to_string()),
+            }],
+            total_bit_span: 1,
+        };
+        let mut index = UniquesIndex::minimal_for_test(catalog, 1);
+        index.idgd_catalog = IdGdCatalog {
+            set: "TEST".to_string(),
+            entries: vec![IdGdCatalogEntry {
+                id_gd: 214,
+                card_count: 1,
+                bitmap_bytes: 1,
+                bitmap_file: "214.roar".to_string(),
+                element_type: "OUTPUT".to_string(),
+                translations: BTreeMap::from([
+                    (
+                        "en_US".to_string(),
+                        LocaleText {
+                            locale: "en_US".to_string(),
+                            text: "Draw a card.".to_string(),
+                        },
+                    ),
+                    (
+                        "fr_FR".to_string(),
+                        LocaleText {
+                            locale: "fr_FR".to_string(),
+                            text: "Piochez une carte.".to_string(),
+                        },
+                    ),
+                ]),
+                m1: None,
+                m2: None,
+                m3: None,
+                ec: None,
+                is_main: true,
+                is_echo: true,
+                duplicated_id_gd: vec![95],
+            }],
+        };
+        index.idgd_by_id = HashMap::from([(214, 0)]);
+        index.id_gd_aliases = IdGdAliasMap::from_catalog(&index.idgd_catalog);
+        // Unremapped compact record stores collapsed alias ID 95 -> canonical 214.
+        let fields = CompactCardFields {
+            faction_code: 1,
+            main_cost: 2,
+            recall_cost: 2,
+            mountain_power: 1,
+            ocean_power: 1,
+            forest_power: 1,
+            main_effect: [[0, 0, 95], [0, 0, 0], [0, 0, 0]],
+            echo_effect: [0, 0, 95],
+        };
+        index.cards = encode_record(&fields).to_vec();
+        index.present_cards.insert(0);
+
+        let card = card_v2_from_index(&index, 0, false).unwrap();
+        assert_eq!(card.main_effect.get("en_US").map(String::as_str), Some("Draw a card."));
+        assert_eq!(card.main_effect.get("fr_FR").map(String::as_str), Some("Piochez une carte."));
+        assert_eq!(card.echo_effect.get("en_US").map(String::as_str), Some("Draw a card."));
+        assert_eq!(card.echo_effect.get("fr_FR").map(String::as_str), Some("Piochez une carte."));
     }
 }

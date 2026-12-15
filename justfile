@@ -154,18 +154,57 @@ publish-index prefix="index":
     fi
     archive_object="{{prefix}}/full_index.tar.zst"
     gsutil cp build/full_index.tar.zst "gs://${GCS_INDEX_BUCKET}/${archive_object}"
-    version="$(python -c "import json; m=json.load(open('build/full_index/ALL_SETS/manifest.json')); print(json.dumps({'version': m['built_at_secs'], 'archive_object': '${archive_object}'}))")"
-    printf '%s\n' "$version" > build/version.json
+    python3 - "{{prefix}}" <<'PY'
+    import hashlib, json, pathlib, sys
+    prefix = sys.argv[1]
+    root = pathlib.Path("build/full_index/ALL_SETS")
+    u = json.loads((root / "manifest.json").read_text(encoding="utf-8"))["built_at_secs"]
+    nu_path = root / "nonunique" / "manifest.json"
+    nu = json.loads(nu_path.read_text(encoding="utf-8"))["built_at_secs"] if nu_path.is_file() else 0
+    h = hashlib.sha256()
+    with open("build/full_index.tar.zst", "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    payload = {
+        "version": max(u, nu),
+        "archive_object": f"{prefix}/full_index.tar.zst",
+        "sha256": h.hexdigest(),
+    }
+    pathlib.Path("build/version.json").write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    PY
     gsutil cp build/version.json "gs://${GCS_INDEX_BUCKET}/{{prefix}}/version.json"
 
 # Publish merged index to GCS (requires gcloud ADC + GCS_INDEX_BUCKET in .env.local).
 [group('4-production'), windows]
 publish-index prefix="index":
+    #!powershell.exe
+    $ErrorActionPreference = "Stop"
     if (-not $env:GCS_INDEX_BUCKET) { throw "Set GCS_INDEX_BUCKET in .env.local" }
     if (-not (Test-Path build/full_index.tar.zst)) { throw "build/full_index.tar.zst not found; run: just compress-index" }
     gsutil cp build/full_index.tar.zst "gs://$($env:GCS_INDEX_BUCKET)/{{prefix}}/full_index.tar.zst"
-    python -c "import json; ao='{{prefix}}/full_index.tar.zst'; m=json.load(open('build/full_index/ALL_SETS/manifest.json')); json.dump({'version': m['built_at_secs'], 'archive_object': ao}, open('build/version.json','w'))"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $py = @'
+    import hashlib, json, pathlib, sys
+    prefix = sys.argv[1]
+    root = pathlib.Path("build/full_index/ALL_SETS")
+    u = json.loads((root / "manifest.json").read_text(encoding="utf-8"))["built_at_secs"]
+    nu_path = root / "nonunique" / "manifest.json"
+    nu = json.loads(nu_path.read_text(encoding="utf-8"))["built_at_secs"] if nu_path.is_file() else 0
+    h = hashlib.sha256()
+    with open("build/full_index.tar.zst", "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    payload = {
+        "version": max(u, nu),
+        "archive_object": f"{prefix}/full_index.tar.zst",
+        "sha256": h.hexdigest(),
+    }
+    pathlib.Path("build/version.json").write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    '@
+    $py | python - "{{prefix}}"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     gsutil cp build/version.json "gs://$($env:GCS_INDEX_BUCKET)/{{prefix}}/version.json"
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # Build the Cloud Run Docker image (requires deployment/production.toml; index is not embedded).
 [group('4-production')]

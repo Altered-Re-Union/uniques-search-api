@@ -314,7 +314,8 @@ impl CardsDataSet {
     ///
     /// When `TriggerId` is absent (or its fragment `Slot` is empty), we classify the row as
     /// `ECHO_EFFECT` if any referenced fragment explicitly has `Slot == "ECHO_EFFECT"` or starts
-    /// with `{D}` / `#{D}` (matching `nonunique.rs`), and `MAIN_EFFECT` otherwise.
+    /// with a Rules 5.0 support symbol (`{D}`/`#{D}`/`{I}`/`#{I}`, matching `nonunique.rs`), and
+    /// `MAIN_EFFECT` otherwise.
     fn effect_rows_for_slot(
         &self,
         unique_print_id: i64,
@@ -355,11 +356,8 @@ impl CardsDataSet {
             .flatten()
             .any(|id| {
                 self.effect_fragments.get(&id).is_some_and(|f| {
-                    if f.slot == "ECHO_EFFECT" {
-                        return true;
-                    }
-                    let trimmed = f.text_en_us.trim_start();
-                    trimmed.starts_with("{D}") || trimmed.starts_with("#{D}")
+                    f.slot == "ECHO_EFFECT"
+                        || crate::effect_text::starts_with_support_symbol(&f.text_en_us)
                 })
             })
     }
