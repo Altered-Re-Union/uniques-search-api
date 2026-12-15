@@ -23,7 +23,7 @@ use crate::http::api::cards::models::{
 pub(crate) fn build_bitmap(
     state: &UniquesIndex,
     format_index: &FormatIndex,
-    collections: &CollectionStore,
+    _collections: &CollectionStore,
     req: &CardsRequest,
 ) -> QueryResult<RoaringBitmap> {
     let mut groups = Vec::new();
@@ -181,10 +181,8 @@ pub(crate) fn build_bitmap(
         groups.push(unified_search_bitmap(state, q));
     }
 
-    if let Some(id) = &req.collection {
-        if let Some(bitmaps) = collections.get(id) {
-            groups.push(bitmaps.unique.clone());
-        }
+    if let Some(bitmaps) = &req.collection {
+        groups.push(bitmaps.unique.clone());
     }
 
     let mut it = groups.into_iter();
