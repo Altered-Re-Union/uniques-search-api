@@ -28,6 +28,7 @@ use crate::http::api::cards::parse::{
     parse_format, parse_has_no_effect, parse_has_zero_power, parse_id_list, parse_name,
     parse_out_of_faction, parse_q, parse_query_multimap, parse_refs, parse_sets, parse_sort,
     parse_sub_types, parse_u32, parse_usize, resolve_collection_filter, resolve_format_filter,
+    validate_text_query,
     QueryMultiMap,
 };
 use crate::http::api::error::{bad_request, map_query_error, ApiResult};
@@ -847,9 +848,12 @@ pub(crate) fn parse_request(
     let index = snapshot.index.as_ref();
     let format_index = snapshot.formats.as_ref();
     let collections = &snapshot.collections;
-    let q = parse_q(params);
-    let name = parse_name(params);
+    let q = parse_q(params)?;
+    let name = parse_name(params)?;
     let effect_text = parse_nonempty_param(params, &["effectText", "effect_text"]);
+    if let Some(ref et) = effect_text {
+        validate_text_query("effectText", et)?;
+    }
     let effects = parse_effect_slots_with_max(params, snapshot.effects.max_main_lines())?;
     let effect_mode = parse_effect_mode(params)?;
     let support_t = parse_id_list(params, "support[t]")?;
