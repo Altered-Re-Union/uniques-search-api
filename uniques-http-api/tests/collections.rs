@@ -89,3 +89,38 @@ async fn post_collection_rejects_invalid_reference() {
 
     assert_eq!(response.status(), 400);
 }
+
+#[tokio::test]
+async fn post_collection_accepts_lowercase_unique_ref_and_rejects_padding_gap() {
+    let server = test_server();
+    // Lowercase unique reference resolves cleanly via O(1) lookup + spawn_blocking.
+    let ok_res = app(server.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v2/collection/lower-deck")
+                .header("content-type", "text/plain")
+                .body(Body::from(format!("{}\n", FIXTURE_REF.to_ascii_lowercase())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), 200);
+    let body = ok_res.into_body().collect().await.unwrap().to_bytes();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["count"], 1);
+
+    // Non-existent UniqueID beyond family max_unique_id is rejected with 400.
+    let gap_res = app(server)
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v2/collection/gap-deck")
+                .header("content-type", "text/plain")
+                .body(Body::from("ALT_TEST_B_AX_04_U_999999\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gap_res.status(), 400);
+}
