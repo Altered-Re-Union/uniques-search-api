@@ -39,8 +39,7 @@ pub struct FamilyMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_family_id: Option<i64>,
     /// Family-invariant segment of `collectorNumberFormatted` — see `card.rs`'s
-    /// `family_collector_number` doc. Uniques only (see
-    /// `cli-indexer/plans/24-collector-number-ingestion.md`).
+    /// `family_collector_number` doc.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collector_family_number: Option<String>,
 }

@@ -78,7 +78,7 @@ pub fn rarity_reference_from_code(code: u8) -> Option<&'static str> {
 }
 
 /// Map `ProductReference` to an on-disk code (`0` = unknown/unmapped). This is also where
-/// "alt-art" already lives (`A`) — see decision D4, no separate alt-art flag needed.
+/// "alt-art" already lives (`A`), so no separate alt-art flag is needed.
 fn product_code_from_reference(reference: &str) -> u8 {
     match reference {
         "B" => 1,

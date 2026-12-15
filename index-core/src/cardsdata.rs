@@ -1,11 +1,8 @@
-//! Adapter from CardsData's exported CSVs to the existing [`CardJson`] shape.
+//! Adapter from CardsData's exported CSVs to the existing [`CardJson`] shape for unique prints.
 //!
-//! Scope: unique prints only (see [`cli-indexer/plans/15-cardsdata-csv-ingestion.md`]). Builds a
-//! [`CardJson`] value per print **in memory** and hands it to the unchanged `CatalogBuilder` /
-//! `compact_fields_from_card` pipeline — no JSON is ever written to disk (see decision D2 in
-//! `docs/non-unique-refonte-decisions.md`).
-//!
-//! [`cli-indexer/plans/15-cardsdata-csv-ingestion.md`]: https://github.com/Altered-Re-Union/uniques-search-api/blob/main/cli-indexer/plans/15-cardsdata-csv-ingestion.md
+//! Builds a [`CardJson`] value per print **in memory** and hands it to the unchanged
+//! `CatalogBuilder` / `compact_fields_from_card` pipeline — no JSON is ever written to disk
+//! (see `docs/architecture.md`).
 
 use crate::card::{
     CardEffect, CardEffectDisplay, CardEffectElement, CardElement, CardElementType, CardJson,
@@ -24,9 +21,8 @@ const LOCALES: [&str; 5] = ["en_US", "fr_FR", "es_ES", "de_DE", "it_IT"];
 
 #[derive(Debug, Deserialize)]
 struct CardFamilyRow {
-    // `CardTypeReference` is intentionally not read here: `CardJson` has no slot for it today.
-    // Surfacing card type (needed so e.g. non-CHARACTER filters can skip the unique branch
-    // entirely, see D4) is Lot 5 scope, not this ingestion slice.
+    // `CardTypeReference` is not read here: unique cards are always `CHARACTER`, and shared
+    // family card types are written to `families.json` via `family_catalog.rs`.
     #[serde(rename = "Id")]
     id: i64,
     #[serde(rename = "Name_en_US")]
