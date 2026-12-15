@@ -1,37 +1,26 @@
 # AGENTS.md
 
-Project-wide notes for AI agents working in this repo.
+## Workspace & Rust conventions
 
-## Cargo workspace
+Root [`Cargo.toml`](Cargo.toml) workspace (`target/` at repo root): `index-core` (shared ingestion, compact binary records, Roaring bitmaps, catalogs), `cli-indexer` (offline build/merge/query CLI), `uniques-http-api` (in-memory Axum REST server).
 
-The repository root [`Cargo.toml`](Cargo.toml) is a workspace with members `index-core`, `cli-indexer`, and `uniques-http-api`. Run `cargo build`, `cargo test`, and `cargo run -p <crate>` from the repo root. Build output goes to `target/` at the root (not under individual crate directories).
+Rust modules use the 2018+ layout (`foo.rs` + `foo/`); never create `mod.rs` files.
 
-- **`index-core`**: shared index library (build, merge, load types, query, bitmaps, catalogs).
-- **`cli-indexer`**: CLI binary (`build`, `merge`, `query`, etc.) — thin wrapper over `index-core`.
-- **`uniques-http-api`**: HTTP server; depends on `index-core` for index types and query helpers.
+## Index artifacts (`build/`) & HTTP config
 
-## Index layout (`build/`)
+`build/` is gitignored; inspect files inside it by passing explicit paths to file-read or directory-listing tools (glob and ripgrep skip gitignored paths).
 
-Both directories below are gitignored (not committed) but present on disk and readable.
+- **`build/full_index.tar.zst`**: compressed merged index loaded by default via [`uniques-http-api/config/default.toml`](uniques-http-api/config/default.toml) (`index.source = "disk"`, `index.path = "./build/full_index.tar.zst"`). Local dev overrides live in gitignored `uniques-http-api/config/local.toml` (copied from [`local.toml.example`](uniques-http-api/config/local.toml.example), port `8234`).
+- **`build/full_index/ALL_SETS`**: unpacked merged hybrid index (`manifest.json` -> `"kind": "merge"`), combining unique bit-space artifacts at the root with the co-located `ALL_SETS/nonunique/` sub-index, `families.json`, and `artist_credits.json` built from `CardsData` CSVs.
+- **`build/sets_index/<SET>`**: per-set unique indexes (`CORE`, `COREKS`, `ALIZE`, `BISE`, `CYCLONE`, `DUSTER`, `EOLE`, …) produced by `cli-indexer build` and merged into `ALL_SETS` by `cli-indexer merge`.
 
-- **`build/full_index/ALL_SETS`** is the merged index to use (`manifest.json` → `"kind": "merge"`).
-  This is what `uniques-http-api` loads by default
-  (`INDEX_PATH=./build/full_index/ALL_SETS`, see `uniques-http-api/.env.local`).
-- **`build/sets_index/`** holds per-set indexes (`CORE`, `COREKS`, `ALIZE`, `BISE`, `CYCLONE`, `DUSTER`, `EOLE`, …)
-  produced by `cli-indexer build`. The `merge` subcommand combines them into `build/full_index/ALL_SETS`.
+## `total_bit_span` / `card_count` gotcha
 
-Current `ALL_SETS` stats (from `manifest.json`): ~5,455,928 cards (`total_bit_span`),
-527 families, 818 distinct `idGd` effect parts.
+In unique `manifest.json` and `catalog.json`, `total_bit_span` (~5,455,928) counts **unique-card bit slots** (`1..=max_unique_id` per family, including zero-byte padding in `cards.bin` for missing `UniqueID`s), whereas distinct unique families (~527) and canonical `idGd` ability fragments (~712 after deduplication) are small. Always intersect unique query results with `present_cards` when excluding padding slots. Non-unique prints (`ALL_SETS/nonunique/`) use a separate, dense, zero-based `print_index` bit space with no padding.
 
-## Note on `card_count` (the ~5.4M number)
+## Documentation pointers
 
-`card_count` / `total_bit_span` counts **unique-card bit slots** (per-UniqueID within each
-family, including padding for gaps), not distinct printable cards. The distinct effect-part
-space is small: `id_gd_count` = 818.
-
-## Reading gitignored files
-
-`Glob` and the codebase search tools respect `.gitignore`, so they will not surface files
-under `build/full_index/` or `build/sets_index/`. Use `Read` with an explicit path, or PowerShell `Get-ChildItem` /
-`Get-Content`, to inspect the index. (Shell here is PowerShell on Windows — use PS syntax,
-not `2>/dev/null`.)
+- **Architecture & module seams** ([`docs/architecture.md`](docs/architecture.md)) — read when modifying ingestion pipelines, unique vs `nonunique/` bit spaces, `QuerySnapshot::assemble`, `UnifiedEffectIndex`, `FormatIndex` polarity (`frontier` unique-only include vs exclude), or `uniques-http-api` module boundaries.
+- **On-disk index format** ([`docs/ALL_SETS-index-format.md`](docs/ALL_SETS-index-format.md)) — read when changing `catalog.json`, `families.json`, `artist_credits.json`, 32-byte or 9-byte `cards.bin`, `idgd_catalog.json`, `status/*.roar`, or `ALL_SETS/nonunique/` files and `_index.json` directories.
+- **CLI & server configuration** ([`docs/cli-reference.md`](docs/cli-reference.md)) — read when adding or invoking `cli-indexer` subcommands (`build --source json|cardsdata`, `build-nonunique`, `merge`, `query`, `bench-query`) or changing `uniques-http-api` TOML / `__` env settings.
+- **HTTP API contract** ([`docs/api-spec.md`](docs/api-spec.md)) — read when changing routes, filter/sort/pagination parameters, or `CardV2` payloads (`/api/v2/search`, `/api/v2/cards`, `/api/v2/card/{ref}`, `/api/v2/effects`, `/api/v2/family/{id}`, `/api/v2/collection/{id}`).
