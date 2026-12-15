@@ -20,15 +20,17 @@ pub struct IdGdCatalogEntry {
     pub bitmap_file: String,
     pub element_type: String,
     pub translations: BTreeMap<String, LocaleText>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m1: Option<BitmapMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m2: Option<BitmapMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m3: Option<BitmapMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m4: Option<BitmapMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ec: Option<BitmapMeta>,
-    /// `true` if this idGd appeared on a main effect line (m1/m2/m3) at least once.
+    /// `true` if this idGd appeared on a main effect line (m1/m2/m3/m4) at least once.
     #[serde(default)]
     pub is_main: bool,
     /// `true` if this idGd appeared on an echo effect line (ec) at least once.
@@ -206,6 +208,7 @@ impl IdGdCatalogBuilder {
                 m1: line_meta(EffectLine::M1),
                 m2: line_meta(EffectLine::M2),
                 m3: line_meta(EffectLine::M3),
+                m4: line_meta(EffectLine::M4),
                 ec: line_meta(EffectLine::Ec),
                 is_main: flags.is_main,
                 is_echo: flags.is_echo,

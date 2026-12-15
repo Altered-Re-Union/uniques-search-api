@@ -42,7 +42,7 @@ struct DecodedCardObject {
     m: u8,
     o: u8,
     f: u8,
-    main_effects: [EffectTuple; 3],
+    main_effects: [EffectTuple; 4],
     echo_effect: EffectTuple,
 }
 
@@ -1082,6 +1082,7 @@ fn decode_card_object(
         effect_tuple(view.main_effect_group(0)),
         effect_tuple(view.main_effect_group(1)),
         effect_tuple(view.main_effect_group(2)),
+        effect_tuple(view.main_effect_group(3)),
     ];
     let echo_effect = effect_tuple(view.echo_effect());
 

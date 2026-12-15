@@ -27,12 +27,17 @@ use crate::http::api::effects::list::{
 use crate::index::loader::NonUniqueEffectLine;
 use crate::index::{NonUniqueQueryIndex, UniquesIndex};
 
-pub(crate) const MAIN_LINES: [EffectLine; 3] = [EffectLine::M1, EffectLine::M2, EffectLine::M3];
+pub(crate) const MAIN_LINES: [EffectLine; 4] = [
+    EffectLine::M1,
+    EffectLine::M2,
+    EffectLine::M3,
+    EffectLine::M4,
+];
 pub(crate) const SUPPORT_LINES: [EffectLine; 1] = [EffectLine::Ec];
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Region {
-    /// A main-effect slot (compacted `effect[N]` index). Searches lines M1/M2/M3.
+    /// A main-effect slot (compacted `effect[N]` index). Searches lines M1/M2/M3/M4.
     Main(u32),
     /// The support/echo slot. Searches line Ec.
     Support,
@@ -320,9 +325,10 @@ impl UnifiedEffectIndex {
         &self.nonunique_effects_etag
     }
 
-    /// Highest 1-based main effect line number supported across unique (`3`) and non-unique prints.
+    /// Highest 1-based main effect line number supported across unique (`M1..M4`) and non-unique prints.
     pub(crate) fn max_main_lines(&self) -> u8 {
-        self.nu_max_main_lines.max(3)
+        self.nu_max_main_lines
+            .max(index_core::compact::MAIN_EFFECT_COUNT as u8)
     }
 
     /// Validate that every `idGd` in `filters` exists in the merged catalog and matches its slot
@@ -553,5 +559,19 @@ fn collect_reachable_on_lines<'a, L: Copy>(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::http::api::cards::test_support::test_state;
+
+    #[test]
+    fn max_main_lines_is_at_least_four_without_nonunique_index() {
+        let state = test_state();
+        assert_eq!(
+            state.snapshot().effects.max_main_lines(),
+            index_core::compact::MAIN_EFFECT_COUNT as u8
+        );
     }
 }

@@ -1301,6 +1301,7 @@ fn load_id_gd_per_line(
                 EffectLine::M1 => entry.m1.as_ref(),
                 EffectLine::M2 => entry.m2.as_ref(),
                 EffectLine::M3 => entry.m3.as_ref(),
+                EffectLine::M4 => entry.m4.as_ref(),
                 EffectLine::Ec => entry.ec.as_ref(),
             };
             let Some(meta) = meta else { continue };

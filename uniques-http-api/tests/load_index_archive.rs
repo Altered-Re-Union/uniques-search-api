@@ -60,7 +60,7 @@ fn assert_loaded_minimal_index(state: &uniques_http_api::AppState) {
 
     assert_eq!(index.catalog().set, "TEST");
     assert_eq!(index.catalog().total_bit_span, 1);
-    assert_eq!(index.cards().len(), 32);
+    assert_eq!(index.cards().len(), index_core::compact::RECORD_SIZE);
     assert!(index.id_gd_whole().is_empty());
     assert!(index.id_gd_per_line().is_empty());
     assert!(index.stats().is_empty());

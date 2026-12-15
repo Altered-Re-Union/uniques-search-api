@@ -13,7 +13,7 @@ use super::models::{
     EffectCombineMode, EffectSlotFilter, IdGdSelector, SortDir, SortField,
 };
 
-pub(crate) const UNIQUE_MAX_MAIN_LINES: u8 = 3;
+pub(crate) const UNIQUE_MAX_MAIN_LINES: u8 = 4;
 
 pub(crate) type QueryMultiMap = HashMap<String, Vec<String>>;
 
@@ -398,7 +398,7 @@ enum EffectFieldSelector {
 }
 
 /// Parses `effect[N][t|c|o|matchCount]` keys into ordered slots (sparse indices allowed),
-/// capping `matchCount` at `UNIQUE_MAX_MAIN_LINES` (`3`) for unique-only `/api/v2/cards`.
+/// capping `matchCount` at `UNIQUE_MAX_MAIN_LINES` (`4`) for unique-only `/api/v2/cards`.
 pub(crate) fn parse_effect_slots(params: &QueryMultiMap) -> ApiResult<Vec<EffectSlotFilter>> {
     parse_effect_slots_with_max(params, UNIQUE_MAX_MAIN_LINES)
 }
@@ -1095,7 +1095,7 @@ mod tests {
         let state = test_state();
         let mut params: QueryMultiMap = HashMap::new();
         params.insert("effect[0][t]".to_string(), vec!["24".to_string()]);
-        params.insert("effect[0][matchCount]".to_string(), vec!["4".to_string()]);
+        params.insert("effect[0][matchCount]".to_string(), vec!["5".to_string()]);
         let err = parse_request(state.index().as_ref(), state.formats().as_ref(), false, &state.snapshot().collections, &params).unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
     }
@@ -1123,6 +1123,12 @@ mod tests {
         params3.insert("effect[0][matchCount]".to_string(), vec!["3".to_string()]);
         let req3 = parse_request(state.index().as_ref(), state.formats().as_ref(), false, &state.snapshot().collections, &params3).unwrap();
         assert_eq!(req3.filters.effects[0].match_count, 3);
+
+        let mut params4: QueryMultiMap = HashMap::new();
+        params4.insert("effect[0][t]".to_string(), vec!["24".to_string()]);
+        params4.insert("effect[0][matchCount]".to_string(), vec!["4".to_string()]);
+        let req4 = parse_request(state.index().as_ref(), state.formats().as_ref(), false, &state.snapshot().collections, &params4).unwrap();
+        assert_eq!(req4.filters.effects[0].match_count, 4);
     }
 
     #[test]

@@ -109,12 +109,13 @@ export function EffectSlotFields({
                   updateMatchCount(Number(e.target.value) as MatchCount)
                 }
                 aria-label="Match count"
-                title="Require this many main-effect lines (M1, M2, M3) to match"
+                title="Require this many main-effect lines (M1, M2, M3, M4) to match"
                 className="rounded border border-slate-600 bg-slate-950 px-1.5 py-1 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
               >
                 <option value={1}>1</option>
                 <option value={2}>2</option>
                 <option value={3}>3</option>
+                <option value={4}>4</option>
               </select>
             </label>
           )}
