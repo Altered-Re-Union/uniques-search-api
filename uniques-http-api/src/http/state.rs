@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use crate::collections::CollectionStore;
 use crate::config::{CollectionsSettings, Settings};
 use crate::formats::FormatIndex;
-use crate::index::UniquesIndex;
+use crate::index::{NonUniqueQueryIndex, UniquesIndex};
 
 pub use crate::index::QuerySnapshot;
 
@@ -63,10 +63,6 @@ impl AppState {
         self.snapshot().effective_built_at_secs()
     }
 
-    pub(crate) fn commit(&self, snapshot: Arc<QuerySnapshot>) {
-        *self.query.write().expect("query lock poisoned") = snapshot;
-    }
-
     /// Atomically commit an assembled snapshot under the write lock iff its effective
     /// `built_at_secs` (`max(unique, nonunique)`) is strictly newer than the currently active
     /// snapshot.
@@ -80,6 +76,32 @@ impl AppState {
         } else {
             None
         }
+    }
+
+    /// Atomically swap `formats` under the write lock iff the active `index` and `nonunique`
+    /// `Arc` identities still match the snapshot the formats were built against, preventing a
+    /// formats hot-reload from clobbering a concurrent unique or non-unique index hot-reload
+    /// (even within the same second).
+    pub(crate) fn swap_formats_if_same_index(
+        &self,
+        expected_index: &Arc<UniquesIndex>,
+        expected_nonunique: Option<&Arc<NonUniqueQueryIndex>>,
+        new_formats: Arc<FormatIndex>,
+    ) -> bool {
+        let mut guard = self.query.write().expect("query lock poisoned");
+        let same_unique = Arc::ptr_eq(&guard.index, expected_index);
+        let same_nonunique = match (guard.nonunique.as_ref(), expected_nonunique) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_unique || !same_nonunique {
+            return false;
+        }
+        let mut next = (**guard).clone();
+        next.formats = new_formats;
+        *guard = Arc::new(next);
+        true
     }
 }
 
@@ -198,5 +220,50 @@ mod tests {
             .expect("swapped");
 
         assert!(!state.snapshot().collections.contains("deck"));
+    }
+
+    #[test]
+    fn swap_formats_if_same_index_rejects_stale_formats_reload() {
+        let state = AppState::new(snapshot_with_index(10));
+        let snap10 = state.snapshot();
+
+        // Concurrent index hot-reload advances built_at_secs from 10 to 20.
+        state
+            .commit_assembled_if_newer(snapshot_with_index(20))
+            .expect("swapped to 20");
+        let snap20 = state.snapshot();
+
+        let mut stale_formats = FormatIndex::empty();
+        stale_formats
+            .manifest_versions
+            .insert("frontier".to_string(), 99);
+        assert!(
+            !state.swap_formats_if_same_index(
+                &snap10.index,
+                snap10.nonunique.as_ref(),
+                Arc::new(stale_formats),
+            ),
+            "formats built against index v10 must not clobber index v20"
+        );
+        assert_eq!(state.current_built_at_secs(), 20);
+        assert!(state.formats().manifest_versions.is_empty());
+
+        // Even a distinct Arc with the exact same built_at_secs (20) must be rejected.
+        let other_v20 = Arc::new(minimal_index(20));
+        assert!(
+            !state.swap_formats_if_same_index(&other_v20, None, Arc::new(FormatIndex::empty())),
+            "formats built against a distinct Arc with identical built_at_secs must be rejected"
+        );
+
+        let mut fresh_formats = FormatIndex::empty();
+        fresh_formats
+            .manifest_versions
+            .insert("frontier".to_string(), 100);
+        assert!(state.swap_formats_if_same_index(
+            &snap20.index,
+            snap20.nonunique.as_ref(),
+            Arc::new(fresh_formats),
+        ));
+        assert_eq!(state.formats().manifest_versions.get("frontier"), Some(&100));
     }
 }
