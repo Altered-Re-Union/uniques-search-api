@@ -76,8 +76,8 @@ impl AppState {
 
     /// Atomically swap the non-unique index (plus optional families & artist credits) into the
     /// active snapshot when `version` is strictly newer than the last applied non-unique overlay,
-    /// rebuilding unified effects, subtype names, and format non-unique bitmaps while leaving the
-    /// multi-million-card uniques index untouched.
+    /// rebuilding unified effects, subtype names, and format non-unique bitmaps outside the write
+    /// lock so concurrent search traffic is never stalled by format I/O.
     pub(crate) fn commit_nonunique_if_newer(
         &self,
         version: u64,
@@ -86,13 +86,12 @@ impl AppState {
         artist_credits: Option<ArtistCreditsFile>,
         settings: &Settings,
     ) -> anyhow::Result<Option<(u64, u64)>> {
-        let mut guard = self.query.write().expect("query lock poisoned");
-        let old_version = self.nonunique_version.load(Ordering::Acquire);
-        if version <= old_version {
+        if version <= self.nonunique_version.load(Ordering::Acquire) {
             return Ok(None);
         }
 
-        let current = Arc::clone(&guard);
+        let current = self.snapshot();
+        let expected_index = Arc::clone(&current.index);
         let new_families = match families {
             Some(map) => Arc::new(map),
             None => Arc::clone(&current.families),
@@ -117,12 +116,18 @@ impl AppState {
             None => Arc::clone(&current.formats),
         };
 
+        let mut guard = self.query.write().expect("query lock poisoned");
+        let old_version = self.nonunique_version.load(Ordering::Acquire);
+        if version <= old_version || !Arc::ptr_eq(&guard.index, &expected_index) {
+            return Ok(None);
+        }
+
         *guard = Arc::new(QuerySnapshot::from_parts(
-            Arc::clone(&current.index),
+            Arc::clone(&guard.index),
             Some(Arc::new(nonunique)),
             new_families,
             new_formats,
-            current.collections.clone(),
+            guard.collections.clone(),
         ));
         self.nonunique_version.store(version, Ordering::Release);
         Ok(Some((old_version, version)))
@@ -136,7 +141,15 @@ impl AppState {
         let old_secs = guard.effective_built_at_secs();
         let new_secs = snapshot.effective_built_at_secs();
         if new_secs > old_secs {
+            let nu_secs = snapshot
+                .nonunique
+                .as_ref()
+                .map(|nu| nu.built_at_secs)
+                .unwrap_or(0);
             *guard = Arc::new(snapshot);
+            if nu_secs > 0 {
+                self.nonunique_version.fetch_max(nu_secs, Ordering::AcqRel);
+            }
             Some((old_secs, new_secs))
         } else {
             None
