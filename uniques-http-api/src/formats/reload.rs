@@ -102,9 +102,11 @@ mod tests {
                 reload: ReloadSettings {
                     enabled: false,
                     interval_secs: None,
+                    api_key: None,
                 },
                 object_store: ObjectStoreSettings::default(),
                 http: HttpIndexSettings::default(),
+                nonunique: crate::config::NonUniqueOverlaySettings::default(),
             },
             formats: Some(FormatsSettings {
                 source: FormatsSourceConfig::Disk {

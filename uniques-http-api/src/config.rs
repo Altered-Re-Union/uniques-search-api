@@ -122,6 +122,27 @@ pub struct IndexSettings {
     pub object_store: ObjectStoreSettings,
     #[serde(default)]
     pub http: HttpIndexSettings,
+    #[serde(default)]
+    pub nonunique: NonUniqueOverlaySettings,
+}
+
+/// Optional fast non-unique overlay (`nonunique.tar.zst` + `nonunique_version.json`),
+/// reloaded independently of the multi-million-card uniques index.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct NonUniqueOverlaySettings {
+    /// Local directory holding `nonunique_version.json` and `nonunique.tar.zst`.
+    /// Env: `INDEX__NONUNIQUE__DIR`.
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// Explicit base URL (HTTP or object-store) holding `nonunique_version.json` and `nonunique.tar.zst`.
+    /// When unset, derived automatically from `index.http.url` or `index.object_store.url`.
+    /// Env: `INDEX__NONUNIQUE__URL`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Polling interval in seconds (`0` disables polling; when unset, inherits `index.reload.interval_secs` if enabled).
+    /// Env: `INDEX__NONUNIQUE__RELOAD_INTERVAL_SECS`.
+    #[serde(default)]
+    pub reload_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -138,6 +159,10 @@ pub struct ReloadSettings {
     pub enabled: bool,
     #[serde(default)]
     pub interval_secs: Option<u64>,
+    /// Optional shared secret enabling `POST /internal/reload` (`X-Api-Key` header).
+    /// Env: `INDEX__RELOAD__API_KEY`.
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 impl ReloadSettings {
@@ -229,6 +254,25 @@ impl Settings {
             bail!("index.http.url must be set when index.source = http");
         }
         Ok(url)
+    }
+
+    pub fn reload_api_key(&self) -> Option<&str> {
+        self.index
+            .reload
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+    }
+
+    pub fn nonunique_reload_interval_secs(&self) -> Option<u64> {
+        if let Some(secs) = self.index.nonunique.reload_interval_secs {
+            return (secs > 0).then_some(secs);
+        }
+        if self.index.reload.enabled {
+            return self.index.reload.interval_secs.filter(|&s| s > 0);
+        }
+        None
     }
 }
 
@@ -655,6 +699,7 @@ mod tests {
         let reload = ReloadSettings {
             enabled: true,
             interval_secs: None,
+            api_key: None,
         };
         assert!(validate_reload(&reload).is_err());
     }
@@ -664,6 +709,7 @@ mod tests {
         let reload = ReloadSettings {
             enabled: false,
             interval_secs: Some(60),
+            api_key: None,
         };
         assert!(validate_reload(&reload).is_err());
     }
@@ -673,6 +719,7 @@ mod tests {
         let reload = ReloadSettings {
             enabled: true,
             interval_secs: Some(30),
+            api_key: None,
         };
         validate_reload(&reload).unwrap();
         assert_eq!(reload.interval_secs().unwrap(), 30);

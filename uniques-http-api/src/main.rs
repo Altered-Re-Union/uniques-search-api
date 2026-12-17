@@ -4,8 +4,9 @@ use anyhow::Context;
 use tokio::net::TcpListener;
 use uniques_http_api::{
     app, load_app_state, load_app_state_from_http, load_app_state_from_object_store, load_env,
-    load_settings, spawn_formats_hot_reload, spawn_hot_reload, AnyIndexSource, DiskIndexSource,
-    HttpIndexClient, IndexSourceKind, ObjectStoreIndexClient, RemoteIndexSource, ServerState,
+    load_settings, reload_nonunique_once, spawn_formats_hot_reload, spawn_hot_reload,
+    spawn_nonunique_hot_reload, AnyIndexSource, DiskIndexSource, HttpIndexClient, IndexSourceKind,
+    NonUniqueOverlaySource, ObjectStoreIndexClient, RemoteIndexSource, ServerState,
 };
 
 #[tokio::main]
@@ -14,10 +15,26 @@ async fn main() -> anyhow::Result<()> {
     let settings = Arc::new(load_settings()?);
 
     let (app_state, reload_source) = load_app_state_and_reload_source(&settings)?;
+    let nonunique_source = NonUniqueOverlaySource::from_settings(&settings)?;
     let server = ServerState {
         app: Arc::new(app_state),
         settings: Arc::clone(&settings),
+        nonunique_source: nonunique_source.clone(),
     };
+
+    if let Some(ref nu_source) = nonunique_source {
+        if let Err(err) = reload_nonunique_once(&server.app, &server.settings, nu_source).await {
+            eprintln!("nonunique startup overlay skipped: {err:#}");
+        }
+        if let Some(interval_secs) = settings.nonunique_reload_interval_secs() {
+            spawn_nonunique_hot_reload(
+                Arc::clone(&server.app),
+                Arc::clone(&server.settings),
+                nu_source.clone(),
+                interval_secs,
+            );
+        }
+    }
 
     if settings.index.reload.enabled {
         if let Some(source) = reload_source {

@@ -11,7 +11,10 @@ pub use loader::{
     load_index_from_http, load_index_from_object_store, HttpIndexClient, NonUniqueQueryIndex,
     ObjectStoreIndexClient,
 };
-pub use reload::{spawn_hot_reload, AnyIndexSource, DiskIndexSource, RemoteIndexSource};
+pub use reload::{
+    reload_nonunique_once, spawn_hot_reload, spawn_nonunique_hot_reload, AnyIndexSource,
+    DiskIndexSource, NonUniqueOverlaySource, RemoteIndexSource,
+};
 pub use query::QueryError;
 pub(crate) use snapshot::CardLookupError;
 pub use snapshot::QuerySnapshot;
