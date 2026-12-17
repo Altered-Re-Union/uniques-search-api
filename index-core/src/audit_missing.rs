@@ -83,8 +83,9 @@ pub fn run(index_dir: &Path, set: &str, json: bool) -> Result<()> {
 }
 
 pub fn family_output_key(catalog: &Catalog, family: &FamilyEntry) -> String {
+    let prefix = family.reference_prefix();
     let set = family.source_set.as_deref().unwrap_or(&catalog.set);
-    format!("ALT_{set}_B_{}", family.family_id)
+    format!("{prefix}_{set}_B_{}", family.family_id)
 }
 
 fn record_tail_nonzero(record: &[u8; RECORD_SIZE]) -> bool {

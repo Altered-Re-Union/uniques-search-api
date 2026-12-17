@@ -711,6 +711,46 @@ struct NonUniquePrintRow {
     permanent: String,
     #[serde(rename = "RESERVE", default)]
     reserve: String,
+    #[serde(
+        rename = "HasCommunityImages",
+        default,
+        deserialize_with = "deserialize_csv_bool"
+    )]
+    has_community_images: bool,
+    #[serde(
+        rename = "ImageVersion",
+        default,
+        deserialize_with = "deserialize_csv_u32"
+    )]
+    image_version: u32,
+}
+
+fn deserialize_csv_bool<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" => Ok(false),
+        "1" | "true" => Ok(true),
+        other => Err(serde::de::Error::custom(format!(
+            "invalid boolean value '{other}'"
+        ))),
+    }
+}
+
+fn deserialize_csv_u32<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    trimmed.parse::<u32>().map_err(|_| {
+        serde::de::Error::custom(format!("invalid u32 value '{trimmed}'"))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -849,6 +889,8 @@ pub struct NonUniquePrintRecord {
     pub is_banned: bool,
     pub is_errated: bool,
     pub is_suspended: bool,
+    pub has_community_images: bool,
+    pub image_version: u32,
     pub main_effect: BTreeMap<String, String>,
     pub echo_effect: BTreeMap<String, String>,
     /// Locale -> space-joined combined text for full-text search.
@@ -900,6 +942,10 @@ pub struct NonUniquePrintMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve: Option<u8>,
     #[serde(default)]
+    pub has_community_images: bool,
+    #[serde(default)]
+    pub image_version: u32,
+    #[serde(default)]
     pub main_effect: BTreeMap<String, String>,
     #[serde(default)]
     pub echo_effect: BTreeMap<String, String>,
@@ -922,6 +968,8 @@ impl From<&NonUniquePrintRecord> for NonUniquePrintMeta {
             is_banned: r.is_banned,
             is_errated: r.is_errated,
             is_suspended: r.is_suspended,
+            has_community_images: r.has_community_images,
+            image_version: r.image_version,
             artist: r.artist.clone(),
             collector_number: r.collector_number.clone(),
             card_type: r.card_type.clone().unwrap_or_default(),
@@ -1113,6 +1161,8 @@ fn load_nonunique_prints_with_refs(
                 is_banned: row.is_banned != 0,
                 is_errated: row.is_errated != 0,
                 is_suspended: row.is_suspended != 0,
+                has_community_images: row.has_community_images,
+                image_version: row.image_version,
                 reference: row.reference,
                 card_family_id: row.card_family_id,
                 fields: CompactNonUniqueFields {
@@ -1662,6 +1712,9 @@ mod tests {
         assert_eq!(prints[1].keywords, vec!["ECHO".to_string(), "FLEETING".to_string()]);
         assert_eq!(prints[2].faction, "NE");
         assert!(!prints[2].is_banned && prints[1].is_errated);
+        // Legacy CSV without HasCommunityImages / ImageVersion defaults cleanly to false / 0.
+        assert!(!prints[0].has_community_images);
+        assert_eq!(prints[0].image_version, 0);
 
         let card_types_raw = fs::read_to_string(nu_dir.join("card_types.json")).unwrap();
         let card_types: BTreeMap<String, BTreeMap<String, String>> =
@@ -1900,5 +1953,63 @@ FLEETING,Fleeting,Fugace,,,\n",
         );
         assert!(prints[1].keywords.contains(&"ECHO".to_string()));
         assert!(prints[1].keywords.contains(&"FLEETING".to_string()));
+    }
+
+    #[test]
+    fn build_nonunique_index_parses_fan_prefix_and_community_image_columns() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("cardsdata");
+        let csv_root = root.join("data").join("csv");
+        let set_dir = csv_root.join("NonUnique").join("RUA1");
+        fs::create_dir_all(&set_dir).unwrap();
+
+        fs::write(
+            csv_root.join("Sets.csv"),
+            "Reference,Name_en_US,IsBaseSet,Origin,OrganizationReference,HasLogo,LogoVersion,LogoExtension\n\
+             RUA1,ReUnion Alpha 1,1,FanContent,REUNION,1,2,svg\n",
+        )
+        .unwrap();
+        fs::write(
+            csv_root.join("CardFamilies.csv"),
+            "Id,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n100,CHARACTER,Fan Heroine,,,,\n",
+        )
+        .unwrap();
+        fs::write(csv_root.join("CardFamilySubTypes.csv"), "CardFamilyId,CardSubTypeReference\n").unwrap();
+        fs::write(csv_root.join("EffectFragments.csv"), "IdGd,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n").unwrap();
+
+        fs::write(
+            set_dir.join("NonUniquePrints.csv"),
+            "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,ArtistId,CollectorNumberFormatted,SerializedNumber,IsPublic,IsSuspended,IsErrated,IsBanned,IsOwnerless,IsSerialized,FOREST_POWER,MAIN_COST,MOUNTAIN_POWER,OCEAN_POWER,PERMANENT,RECALL_COST,RESERVE,ReprintOf,HasCommunityImages,ImageVersion\n\
+             1,FAN_RUA1_B_AX_01_C,100,RUA1,AX,C,B,,RUA1-001-C,,1,0,0,0,0,0,2,3,2,2,,3,,,1,4\n\
+             2,FAN_RUA1_B_AX_01_R1,100,RUA1,AX,R,B,,RUA1-001-R1,,1,0,0,0,0,0,2,3,2,2,,3,,,0,0\n\
+             3,FAN_RUA1_B_AX_01_E,100,RUA1,AX,E,B,,RUA1-001-E,,1,0,0,0,0,0,2,3,2,2,,3,,,,\n",
+        )
+        .unwrap();
+        fs::write(
+            set_dir.join("PrintEffectFragments.csv"),
+            "PrintId,DisplayIndex,TriggerId,ConditionId,EffectId\n",
+        )
+        .unwrap();
+
+        let out_dir = tmp.path().join("out");
+        let summary = build_nonunique_index(&root, &["RUA1".to_string()], &out_dir)
+            .expect("build_nonunique_index succeeds with FAN_ and community columns");
+        assert_eq!(summary.cards_indexed, 3);
+
+        let prints_raw = fs::read_to_string(out_dir.join("RUA1/nonunique/prints.json")).unwrap();
+        let prints: Vec<NonUniquePrintMeta> = serde_json::from_str(&prints_raw).unwrap();
+        assert_eq!(prints.len(), 3);
+        assert_eq!(prints[0].reference, "FAN_RUA1_B_AX_01_C");
+        assert_eq!(prints[0].set_name, "ReUnion Alpha 1");
+        assert!(prints[0].has_community_images);
+        assert_eq!(prints[0].image_version, 4);
+
+        assert_eq!(prints[1].reference, "FAN_RUA1_B_AX_01_E");
+        assert!(!prints[1].has_community_images);
+        assert_eq!(prints[1].image_version, 0);
+
+        assert_eq!(prints[2].reference, "FAN_RUA1_B_AX_01_R1");
+        assert!(!prints[2].has_community_images);
+        assert_eq!(prints[2].image_version, 0);
     }
 }

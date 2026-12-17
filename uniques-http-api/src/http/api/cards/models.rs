@@ -110,6 +110,8 @@ pub struct CardV2 {
     pub reserve: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legal_formats: Option<Vec<String>>,
+    pub has_community_images: bool,
+    pub image_version: u32,
     #[serde(rename = "debug_bga_trigram", skip_serializing_if = "Option::is_none")]
     pub debug_bga_trigram: Option<String>,
     /// Structured effect lines (trigger / condition / output idGd elements), main lines first then

@@ -508,6 +508,8 @@ pub(crate) fn card_v2_from_index(
         permanent: None,
         reserve: None,
         legal_formats: None,
+        has_community_images: false,
+        image_version: 0,
         debug_bga_trigram: debug_bga_trigram.then(|| build_debug_bga_trigram(&view)),
         abilities: build_abilities(state, &view),
     })
@@ -654,6 +656,8 @@ pub fn nonunique_card_v2(
             permanent: meta.permanent,
             reserve: meta.reserve,
             legal_formats,
+            has_community_images: meta.has_community_images,
+            image_version: meta.image_version,
             debug_bga_trigram: None,
             abilities,
         })
@@ -730,6 +734,8 @@ pub fn nonunique_card_v2(
             permanent: None,
             reserve: None,
             legal_formats,
+            has_community_images: false,
+            image_version: 0,
             debug_bga_trigram: None,
             abilities: Vec::new(),
         })

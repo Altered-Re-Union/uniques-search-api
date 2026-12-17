@@ -229,8 +229,9 @@ impl QuerySnapshot {
             remaining_skip = 0;
             for bit in present.range(f.start_bit..end).skip(skip).take(need) {
                 let uid = bit - f.start_bit + 1;
+                let prefix = f.reference_prefix();
                 unique_prints.push(format!(
-                    "ALT_{set}_B_{}_{}_U_{uid}",
+                    "{prefix}_{set}_B_{}_{}_U_{uid}",
                     f.faction, f.family_number
                 ));
             }

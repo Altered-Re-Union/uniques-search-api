@@ -1105,6 +1105,180 @@ async fn unique_without_effect_ids_has_no_abilities_key() {
     let (status, uniq) = get_json(&state, "/api/v2/card/ALT_TEST_B_AX_04_U_1").await;
     assert_eq!(status, 200);
     assert!(uniq.get("abilities").is_none());
+    assert_eq!(uniq["hasCommunityImages"], false);
+    assert_eq!(uniq["imageVersion"], 0);
+}
+
+#[tokio::test]
+async fn card_v2_exposes_community_image_metadata_and_fan_prefix() {
+    let root_dir = std::env::temp_dir().join(format!("unified_fan_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root_dir).unwrap();
+    let _guard = TempGuard(root_dir.clone());
+
+    let idx_dir = root_dir.join("unified_index");
+    copy_dir_recursive(Path::new(FIXTURE_INDEX), &idx_dir);
+
+    // Patch minimal_index catalog.json so the fixture unique becomes a FAN_ card in set RUA1 with card_family_id 200.
+    let catalog_path = idx_dir.join("catalog.json");
+    let mut catalog: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    catalog["set"] = serde_json::json!("RUA1");
+    catalog["families"][0]["first_reference"] = serde_json::json!("FAN_RUA1_B_AX_04_U_1");
+    catalog["families"][0]["card_family_id"] = serde_json::json!(200);
+    catalog["families"][0]["set"] = serde_json::json!({
+        "reference": "RUA1",
+        "name": "ReUnion Alpha 1",
+        "code": null
+    });
+    fs::write(&catalog_path, serde_json::to_string_pretty(&catalog).unwrap()).unwrap();
+
+    let manifest_path = idx_dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["set"] = serde_json::json!("RUA1");
+    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+
+    let cardsdata = root_dir.join("cardsdata");
+    let csv_root = cardsdata.join("data").join("csv");
+    let rua_dir = csv_root.join("NonUnique").join("RUA1");
+    let core_dir = csv_root.join("NonUnique").join("CORE");
+    fs::create_dir_all(&rua_dir).unwrap();
+    fs::create_dir_all(&core_dir).unwrap();
+
+    fs::write(
+        csv_root.join("Sets.csv"),
+        "Reference,Name_en_US,IsBaseSet,Origin,OrganizationReference,HasLogo,LogoVersion,LogoExtension\n\
+         CORE,Beyond the Gates,1,Official,EQUINOX,0,0,\n\
+         RUA1,ReUnion Alpha 1,1,FanContent,REUNION,1,2,svg\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("Artists.csv"), "Id,NickName\n7,Fan Artist\n").unwrap();
+    fs::write(csv_root.join("ArtistCreditMembers.csv"), "CreditArtistId,MemberArtistId\n").unwrap();
+    fs::write(
+        csv_root.join("CardTypes.csv"),
+        "Reference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\nCHARACTER,Character,Personnage,,,\n",
+    )
+    .unwrap();
+    fs::write(
+        csv_root.join("CardFamilies.csv"),
+        "Id,CardTypeReference,Name_en_US,Name_fr_FR,Name_es_ES,Name_de_DE,Name_it_IT\n200,CHARACTER,Fan Guardian,,,,\n",
+    )
+    .unwrap();
+    fs::write(csv_root.join("CardFamilySubTypes.csv"), "CardFamilyId,CardSubTypeReference\n").unwrap();
+    fs::write(csv_root.join("Keywords.csv"), "Reference,DisplayWeb_en_US\n").unwrap();
+    fs::write(
+        csv_root.join("EffectFragments.csv"),
+        "IdGd,KeywordReference,Slot,Text_en_US,Text_fr_FR,Text_es_ES,Text_de_DE,Text_it_IT\n",
+    )
+    .unwrap();
+
+    // Legacy NonUniquePrints.csv without HasCommunityImages / ImageVersion columns.
+    fs::write(
+        core_dir.join("NonUniquePrints.csv"),
+        "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,IsSerialized,ArtistId,CollectorNumberFormatted,MAIN_COST,RECALL_COST,MOUNTAIN_POWER,OCEAN_POWER,FOREST_POWER,PERMANENT,RESERVE,IsBanned,IsErrated,IsSuspended\n\
+         1,ALT_CORE_B_AX_01_C,200,CORE,AX,C,B,0,7,BTG-001-C,2,2,1,1,1,,,0,0,0\n",
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("PrintEffectFragments.csv"),
+        "PrintId,EffectId,DisplayIndex,TriggerId,ConditionId\n",
+    )
+    .unwrap();
+
+    // New NonUniquePrints.csv with HasCommunityImages & ImageVersion and FAN_ references.
+    fs::write(
+        rua_dir.join("NonUniquePrints.csv"),
+        "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,ArtistId,CollectorNumberFormatted,SerializedNumber,IsPublic,IsSuspended,IsErrated,IsBanned,IsOwnerless,IsSerialized,FOREST_POWER,MAIN_COST,MOUNTAIN_POWER,OCEAN_POWER,PERMANENT,RECALL_COST,RESERVE,ReprintOf,HasCommunityImages,ImageVersion\n\
+         2,FAN_RUA1_B_AX_04_C,200,RUA1,AX,C,B,7,RUA1-004-C,,1,0,0,0,0,0,3,2,3,3,,3,,,1,5\n\
+         3,FAN_RUA1_B_AX_04_R2,200,RUA1,BR,R,B,7,RUA1-004-R2,,1,0,0,0,0,0,4,2,4,4,,3,,,0,0\n",
+    )
+    .unwrap();
+    fs::write(
+        rua_dir.join("PrintEffectFragments.csv"),
+        "PrintId,DisplayIndex,TriggerId,ConditionId,EffectId\n",
+    )
+    .unwrap();
+
+    build_nonunique_index(
+        &cardsdata,
+        &["CORE".to_string(), "RUA1".to_string()],
+        &idx_dir,
+    )
+    .expect("build_nonunique_index succeeds");
+
+    let mut settings = ServerState::for_test(load_index(Path::new(FIXTURE_INDEX)).unwrap())
+        .settings
+        .as_ref()
+        .clone();
+    settings.index.path = Some(idx_dir.to_string_lossy().into_owned());
+    let app_state = load_app_state(&settings).expect("load unified app_state");
+    let state = ServerState::for_test(app_state);
+
+    // 1. Non-unique FAN_ card with HasCommunityImages = 1, ImageVersion = 5.
+    let (status, nu_comm) = get_json(&state, "/api/v2/card/FAN_RUA1_B_AX_04_C").await;
+    assert_eq!(status, 200);
+    assert_eq!(nu_comm["reference"], "FAN_RUA1_B_AX_04_C");
+    assert_eq!(nu_comm["hasCommunityImages"], true);
+    assert_eq!(nu_comm["imageVersion"], 5);
+
+    // 2. Non-unique legacy CSV row defaults to false / 0.
+    let (status, nu_legacy) = get_json(&state, "/api/v2/card/ALT_CORE_B_AX_01_C").await;
+    assert_eq!(status, 200);
+    assert_eq!(nu_legacy["hasCommunityImages"], false);
+    assert_eq!(nu_legacy["imageVersion"], 0);
+
+    // 3. Unique FAN_ card resolves by FAN_ ref and defaults community fields to false / 0.
+    let (status, uniq_fan) = get_json(&state, "/api/v2/card/FAN_RUA1_B_AX_04_U_1").await;
+    assert_eq!(status, 200);
+    assert_eq!(uniq_fan["reference"], "FAN_RUA1_B_AX_04_U_1");
+    assert_eq!(uniq_fan["hasCommunityImages"], false);
+    assert_eq!(uniq_fan["imageVersion"], 0);
+
+    // ALT_ prefix must NOT resolve a FAN_ family.
+    let (status_alt, _) = get_json(&state, "/api/v2/card/ALT_RUA1_B_AX_04_U_1").await;
+    assert_eq!(status_alt, 404);
+
+    // 4. /api/v2/cards returns FAN_ unique card with community defaults.
+    let (status, cards_res) = get_json(&state, "/api/v2/cards?set[]=RUA1").await;
+    assert_eq!(status, 200);
+    assert_eq!(cards_res["cards"][0]["reference"], "FAN_RUA1_B_AX_04_U_1");
+    assert_eq!(cards_res["cards"][0]["hasCommunityImages"], false);
+    assert_eq!(cards_res["cards"][0]["imageVersion"], 0);
+
+    // 5. /api/v2/search returns hasCommunityImages & imageVersion on non-unique and unique cards.
+    let (status, search_res) = get_json(&state, "/api/v2/search?set[]=RUA1&sort=reference:asc").await;
+    assert_eq!(status, 200);
+    assert_eq!(search_res["iter"]["total"], 3);
+    assert_eq!(search_res["cards"][0]["reference"], "FAN_RUA1_B_AX_04_C");
+    assert_eq!(search_res["cards"][0]["hasCommunityImages"], true);
+    assert_eq!(search_res["cards"][0]["imageVersion"], 5);
+    assert_eq!(search_res["cards"][1]["reference"], "FAN_RUA1_B_AX_04_R2");
+    assert_eq!(search_res["cards"][1]["hasCommunityImages"], false);
+    assert_eq!(search_res["cards"][1]["imageVersion"], 0);
+    assert_eq!(search_res["cards"][2]["reference"], "FAN_RUA1_B_AX_04_U_1");
+    assert_eq!(search_res["cards"][2]["hasCommunityImages"], false);
+    assert_eq!(search_res["cards"][2]["imageVersion"], 0);
+
+    // 6. /api/v2/family/{id} emits FAN_ unique reference.
+    let (status, fam_res) = get_json(&state, "/api/v2/family/200").await;
+    assert_eq!(status, 200);
+    assert_eq!(fam_res["uniquePrints"], serde_json::json!(["FAN_RUA1_B_AX_04_U_1"]));
+    assert_eq!(
+        fam_res["nonUniquePrints"],
+        serde_json::json!([
+            "ALT_CORE_B_AX_01_C",
+            "FAN_RUA1_B_AX_04_C",
+            "FAN_RUA1_B_AX_04_R2"
+        ])
+    );
+
+    // 7. Legacy nonunique index without prints.json still serves cards with false / 0.
+    fs::remove_file(idx_dir.join("nonunique/prints.json")).unwrap();
+    let legacy_state = ServerState::for_test(load_app_state(&settings).unwrap());
+    let (status, legacy_card) = get_json(&legacy_state, "/api/v2/card/FAN_RUA1_B_AX_04_C").await;
+    assert_eq!(status, 200);
+    assert_eq!(legacy_card["hasCommunityImages"], false);
+    assert_eq!(legacy_card["imageVersion"], 0);
 }
 
 #[tokio::test]

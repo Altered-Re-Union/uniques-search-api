@@ -217,6 +217,7 @@ pub fn normalize_name_for_search(name: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FamilyKey {
+    pub prefix: String,
     pub set: String,
     pub faction: String,
     pub family_number: String,
@@ -246,6 +247,7 @@ impl FamilyLookupIndex {
 
     pub fn max_unique_id(&self, parsed: &ParsedCardPath) -> Option<u32> {
         let key = FamilyKey {
+            prefix: parsed.prefix.clone(),
             set: parsed.set.clone(),
             faction: parsed.faction.clone(),
             family_number: parsed.family_number.clone(),
@@ -255,6 +257,7 @@ impl FamilyLookupIndex {
 
     pub fn resolve(&self, parsed: &ParsedCardPath) -> Result<u32, FamilyResolveError> {
         let key = FamilyKey {
+            prefix: parsed.prefix.clone(),
             set: parsed.set.clone(),
             faction: parsed.faction.clone(),
             family_number: parsed.family_number.clone(),
@@ -553,6 +556,7 @@ pub fn build_family_lookup_index(catalog: &Catalog) -> FamilyLookupIndex {
             .unwrap_or(&catalog.set)
             .to_string();
         let key = FamilyKey {
+            prefix: family.reference_prefix().to_string(),
             set,
             faction: family.faction.clone(),
             family_number: family.family_number.clone(),
