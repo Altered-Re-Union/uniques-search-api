@@ -1,4 +1,5 @@
 mod disk;
+mod nonunique;
 mod remote;
 mod source;
 mod tick;
@@ -11,6 +12,9 @@ use crate::http::state::AppState;
 use tokio::time::MissedTickBehavior;
 
 pub use disk::DiskIndexSource;
+pub use nonunique::{
+    reload_nonunique_once, spawn_nonunique_hot_reload, NonUniqueOverlaySource,
+};
 pub use remote::RemoteIndexSource;
 pub use source::IndexSource;
 

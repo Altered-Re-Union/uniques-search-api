@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+use index_core::artist_credits::ArtistCreditsFile;
+use index_core::family_catalog::FamilyCatalogEntry;
 
 use crate::collections::CollectionStore;
 use crate::config::{CollectionsSettings, Settings};
-use crate::formats::FormatIndex;
-use crate::index::{NonUniqueQueryIndex, UniquesIndex};
+use crate::formats::{load_format_index, FormatIndex};
+use crate::index::{NonUniqueOverlaySource, NonUniqueQueryIndex, UniquesIndex};
 
 pub use crate::index::QuerySnapshot;
 
@@ -12,17 +16,20 @@ pub use crate::index::QuerySnapshot;
 pub struct ServerState {
     pub app: Arc<AppState>,
     pub settings: Arc<Settings>,
+    pub nonunique_source: Option<NonUniqueOverlaySource>,
 }
 
 /// Axum shared state; holds the loaded index, format filters, and collections.
 pub struct AppState {
     query: RwLock<Arc<QuerySnapshot>>,
+    nonunique_version: AtomicU64,
 }
 
 impl AppState {
     pub(crate) fn new(snapshot: QuerySnapshot) -> Self {
         Self {
             query: RwLock::new(Arc::new(snapshot)),
+            nonunique_version: AtomicU64::new(0),
         }
     }
 
@@ -63,6 +70,69 @@ impl AppState {
         self.snapshot().effective_built_at_secs()
     }
 
+    pub fn current_nonunique_version(&self) -> u64 {
+        self.nonunique_version.load(Ordering::Acquire)
+    }
+
+    /// Atomically swap the non-unique index (plus optional families & artist credits) into the
+    /// active snapshot when `version` is strictly newer than the last applied non-unique overlay,
+    /// rebuilding unified effects, subtype names, and format non-unique bitmaps outside the write
+    /// lock so concurrent search traffic is never stalled by format I/O.
+    pub(crate) fn commit_nonunique_if_newer(
+        &self,
+        version: u64,
+        mut nonunique: NonUniqueQueryIndex,
+        families: Option<BTreeMap<i64, FamilyCatalogEntry>>,
+        artist_credits: Option<ArtistCreditsFile>,
+        settings: &Settings,
+    ) -> anyhow::Result<Option<(u64, u64)>> {
+        if version <= self.nonunique_version.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        let current = self.snapshot();
+        let expected_index = Arc::clone(&current.index);
+        let new_families = match families {
+            Some(map) => Arc::new(map),
+            None => Arc::clone(&current.families),
+        };
+        nonunique.bind_families(&new_families);
+
+        let credits = match artist_credits {
+            Some(file) => Arc::new(crate::index::loader::resolve_artist_credits(
+                Some(&file),
+                &settings.artists,
+            )?),
+            None => Arc::clone(&current.index.artist_credits),
+        };
+        nonunique.artist_credits = credits;
+
+        let new_formats = match settings.formats.as_ref().filter(|f| f.is_enabled()) {
+            Some(fmt_settings) => Arc::new(load_format_index(
+                &current.index,
+                Some(&nonunique),
+                fmt_settings,
+            )),
+            None => Arc::clone(&current.formats),
+        };
+
+        let mut guard = self.query.write().expect("query lock poisoned");
+        let old_version = self.nonunique_version.load(Ordering::Acquire);
+        if version <= old_version || !Arc::ptr_eq(&guard.index, &expected_index) {
+            return Ok(None);
+        }
+
+        *guard = Arc::new(QuerySnapshot::from_parts(
+            Arc::clone(&guard.index),
+            Some(Arc::new(nonunique)),
+            new_families,
+            new_formats,
+            guard.collections.clone(),
+        ));
+        self.nonunique_version.store(version, Ordering::Release);
+        Ok(Some((old_version, version)))
+    }
+
     /// Atomically commit an assembled snapshot under the write lock iff its effective
     /// `built_at_secs` (`max(unique, nonunique)`) is strictly newer than the currently active
     /// snapshot.
@@ -71,7 +141,15 @@ impl AppState {
         let old_secs = guard.effective_built_at_secs();
         let new_secs = snapshot.effective_built_at_secs();
         if new_secs > old_secs {
+            let nu_secs = snapshot
+                .nonunique
+                .as_ref()
+                .map(|nu| nu.built_at_secs)
+                .unwrap_or(0);
             *guard = Arc::new(snapshot);
+            if nu_secs > 0 {
+                self.nonunique_version.fetch_max(nu_secs, Ordering::AcqRel);
+            }
             Some((old_secs, new_secs))
         } else {
             None
@@ -110,8 +188,8 @@ impl ServerState {
     pub fn for_test(app: AppState) -> Self {
         use crate::config::{
             ArtistsSettings, CardsSettings, CollectionsSettings, HttpIndexSettings, HttpSettings,
-            IndexSettings, IndexSourceKind, ObjectStoreSettings, ReloadSettings, ServerSettings,
-            Settings,
+            IndexSettings, IndexSourceKind, NonUniqueOverlaySettings, ObjectStoreSettings,
+            ReloadSettings, ServerSettings, Settings,
         };
 
         Self {
@@ -125,9 +203,11 @@ impl ServerState {
                     reload: ReloadSettings {
                         enabled: false,
                         interval_secs: None,
+                        api_key: None,
                     },
                     object_store: ObjectStoreSettings::default(),
                     http: HttpIndexSettings::default(),
+                    nonunique: NonUniqueOverlaySettings::default(),
                 },
                 formats: None,
                 collections: CollectionsSettings {
@@ -137,6 +217,7 @@ impl ServerState {
                 cards: CardsSettings::default(),
                 artists: ArtistsSettings::default(),
             }),
+            nonunique_source: None,
         }
     }
 }
