@@ -233,7 +233,7 @@ impl CardsDataSet {
     /// All unique prints for this set as `(ParsedCardPath, CardJson)`, sorted the way
     /// `CatalogBuilder::on_card` requires (family-contiguous, ascending `unique_id`).
     ///
-    /// A row whose `Reference` doesn't match the `ALT_<SET>_B_<faction>_<family>_U_<id>` pattern
+    /// A row whose `Reference` doesn't match the `<ALT|FAN>_<SET>_B_<faction>_<family>_U_<id>` pattern
     /// is skipped rather than failing the whole build — mirrors `crawl.rs`'s handling of
     /// non-card files (e.g. CardsData carries a `FOILER` placeholder row, same idea as the
     /// `FOILER` paths the JSON-crawl discovery already filters out).

@@ -70,6 +70,17 @@ pub struct FamilyEntry {
     pub collector_family_number: Option<String>,
 }
 
+impl FamilyEntry {
+    /// Card reference origin prefix (`"ALT"` or `"FAN"`), derived from `first_reference`.
+    pub fn reference_prefix(&self) -> &str {
+        self.first_reference
+            .split('_')
+            .next()
+            .filter(|p| crate::path::is_card_prefix(p))
+            .unwrap_or("ALT")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedCard {
     pub reference: String,
@@ -80,6 +91,7 @@ pub struct DecodedCard {
 }
 
 struct CurrentFamily {
+    prefix: String,
     family_id: String,
     faction: String,
     family_number: String,
@@ -161,8 +173,8 @@ impl CatalogBuilder {
     fn finalize_current(&mut self) -> Result<()> {
         if let Some(c) = self.current.take() {
             let first_reference = format!(
-                "ALT_{}_B_{}_{}_U_1",
-                self.set, c.faction, c.family_number
+                "{}_{}_B_{}_{}_U_1",
+                c.prefix, self.set, c.faction, c.family_number
             );
             self.families.push(FamilyEntry {
                 start_bit: c.start_bit,
@@ -190,6 +202,7 @@ impl CatalogBuilder {
 
     fn start_family(&mut self, parsed: &ParsedCardPath, card: &CardJson) {
         self.current = Some(CurrentFamily {
+            prefix: parsed.prefix.clone(),
             family_id: parsed.family_id(),
             faction: parsed.faction.clone(),
             family_number: parsed.family_number.clone(),
@@ -221,7 +234,8 @@ impl Catalog {
             .families
             .iter()
             .filter(|f| {
-                f.faction == parsed.faction
+                f.reference_prefix() == parsed.prefix
+                    && f.faction == parsed.faction
                     && f.family_number == parsed.family_number
                     && f.source_set.as_deref().unwrap_or(&self.set) == parsed.set
             })
@@ -270,11 +284,12 @@ impl Catalog {
         let family = self.family_for_bit(bit)?;
 
         let unique_id = bit - family.start_bit + 1;
+        let prefix = family.reference_prefix();
         let set = family.source_set.as_deref().unwrap_or(&self.set);
         Ok(DecodedCard {
             reference: format!(
-                "ALT_{}_B_{}_{}_U_{}",
-                set, family.faction, family.family_number, unique_id
+                "{}_{}_B_{}_{}_U_{}",
+                prefix, set, family.faction, family.family_number, unique_id
             ),
             unique_id,
             family_id: family.family_id.clone(),
@@ -375,6 +390,29 @@ mod tests {
         assert_eq!(family.artist, "Edward Cheekokseang");
         assert_eq!(family.set.code.as_deref(), Some("BTG"));
         assert_eq!(family.card_sub_types.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn fan_prefix_preserved_across_build_lookup_and_decode() -> Result<()> {
+        let card = empty_card();
+        let mut b = CatalogBuilder::new("RUA1");
+        let p = parse_card_path(
+            Path::new("json/RUA1/LY/02/FAN_RUA1_B_LY_02_U_3.json"),
+            "RUA1",
+        )?;
+        let bit = b.on_card(&p, &card)?;
+        assert_eq!(bit, 2);
+
+        let catalog = b.into_catalog()?;
+        assert_eq!(catalog.families[0].first_reference, "FAN_RUA1_B_LY_02_U_1");
+        assert_eq!(catalog.decode_bit(2)?.reference, "FAN_RUA1_B_LY_02_U_3");
+
+        let parsed_fan = crate::path::parse_card_reference("FAN_RUA1_B_LY_02_U_3")?;
+        assert_eq!(catalog.lookup_bit(&parsed_fan)?, 2);
+
+        let parsed_alt = crate::path::parse_card_reference("ALT_RUA1_B_LY_02_U_3")?;
+        assert!(catalog.lookup_bit(&parsed_alt).is_err());
         Ok(())
     }
 }

@@ -73,8 +73,8 @@ mod tests {
         for reference in standard_variation_overrides() {
             let parts: Vec<&str> = reference.split('_').collect();
             assert!(
-                parts.len() == 6 && parts[0] == "ALT" && parts[2] != "B",
-                "{reference}: expected ALT_<SET>_<A|P>_<FACTION>_<NUM>_<RARITY>"
+                parts.len() == 6 && crate::path::is_card_prefix(parts[0]) && parts[2] != "B",
+                "{reference}: expected <ALT|FAN>_<SET>_<A|P>_<FACTION>_<NUM>_<RARITY>"
             );
             // Unique references (`..._U_<id>`) are always standard: they don't belong here.
             assert!(parse_card_reference(reference).is_err(), "{reference}");
