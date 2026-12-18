@@ -687,6 +687,12 @@ struct NonUniquePrintRow {
     artist_id: Option<i64>,
     #[serde(rename = "CollectorNumberFormatted", default)]
     collector_number_formatted: String,
+    #[serde(
+        rename = "IsPublic",
+        default = "default_csv_true",
+        deserialize_with = "deserialize_csv_bool_default_true"
+    )]
+    is_public: bool,
     #[serde(rename = "IsSerialized")]
     is_serialized: u8,
     #[serde(rename = "IsBanned")]
@@ -723,6 +729,24 @@ struct NonUniquePrintRow {
         deserialize_with = "deserialize_csv_u32"
     )]
     image_version: u32,
+}
+
+fn default_csv_true() -> bool {
+    true
+}
+
+fn deserialize_csv_bool_default_true<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        other => Err(serde::de::Error::custom(format!(
+            "invalid boolean value '{other}'"
+        ))),
+    }
 }
 
 fn deserialize_csv_bool<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
@@ -1098,7 +1122,7 @@ fn load_nonunique_prints_with_refs(
 
     let mut out: Vec<NonUniquePrintRecord> = rows
         .into_iter()
-        .filter(|row| !row.reference.contains("FOILER"))
+        .filter(|row| row.is_public && !row.reference.contains("FOILER"))
         .map(|row| {
             let effects = effect_rows_by_print
                 .get(&row.id)
@@ -1982,7 +2006,8 @@ FLEETING,Fleeting,Fugace,,,\n",
             "Id,Reference,CardFamilyId,SetReference,FactionReference,RarityReference,ProductReference,ArtistId,CollectorNumberFormatted,SerializedNumber,IsPublic,IsSuspended,IsErrated,IsBanned,IsOwnerless,IsSerialized,FOREST_POWER,MAIN_COST,MOUNTAIN_POWER,OCEAN_POWER,PERMANENT,RECALL_COST,RESERVE,ReprintOf,HasCommunityImages,ImageVersion\n\
              1,FAN_RUA1_B_AX_01_C,100,RUA1,AX,C,B,,RUA1-001-C,,1,0,0,0,0,0,2,3,2,2,,3,,,1,4\n\
              2,FAN_RUA1_B_AX_01_R1,100,RUA1,AX,R,B,,RUA1-001-R1,,1,0,0,0,0,0,2,3,2,2,,3,,,0,0\n\
-             3,FAN_RUA1_B_AX_01_E,100,RUA1,AX,E,B,,RUA1-001-E,,1,0,0,0,0,0,2,3,2,2,,3,,,,\n",
+             3,FAN_RUA1_B_AX_01_E,100,RUA1,AX,E,B,,RUA1-001-E,,1,0,0,0,0,0,2,3,2,2,,3,,,,\n\
+             4,FAN_RUA1_A_AX_01_C,100,RUA1,AX,C,A,,RUA1-001-A,,0,0,0,0,0,0,2,3,2,2,,3,,,1,1\n",
         )
         .unwrap();
         fs::write(
